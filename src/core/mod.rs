@@ -1,3 +1,5 @@
+/// Saved test case management (`argo case`) for adding, listing, and removing fixtures.
+pub mod cases;
 /// Cache cleanup service for `.argo` artifacts and test directories.
 pub mod clean;
 /// C++ and assembly compilation, metadata tracking, and cross-compiler resolution.

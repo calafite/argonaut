@@ -239,7 +239,18 @@ impl Runner {
         input_file: &Path,
         flags: RunnerFlags,
     ) -> Result<ExecutionResult> {
+        Self::execute_captured_with_args(binary, &[], input_file, flags)
+    }
+
+    /// Executes `binary` with command-line `args` and `input_file` on stdin, capturing output, timing, and peak RSS.
+    pub fn execute_captured_with_args(
+        binary: &Path,
+        args: &[String],
+        input_file: &Path,
+        flags: RunnerFlags,
+    ) -> Result<ExecutionResult> {
         let mut child_command = Self::child_command(binary, true, input_file, flags)?;
+        child_command.args(args);
         let mut child = child_command.spawn()?;
 
         let child_stdout = child.stdout.take().expect("Failed to open stdout");
