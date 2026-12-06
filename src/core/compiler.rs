@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -433,13 +434,7 @@ impl Compiler {
             }
         }
 
-        let supported = match Self::sanitizer_probe(compiler_cmd) {
-            Ok(mut command) => match command.status() {
-                Ok(status) => status.success(),
-                Err(_) => false,
-            },
-            Err(_) => false,
-        };
+        let supported = Self::run_sanitizer_probe(compiler_cmd);
 
         let mut guard = match cache.lock() {
             Ok(guard) => guard,
@@ -688,11 +683,39 @@ impl Compiler {
         Ok(())
     }
 
+    /// Spawns [`Self::sanitizer_probe`], feeds a minimal `main` translation unit on stdin, and
+    /// returns whether compiling and linking with sanitizers succeeds.
+    fn run_sanitizer_probe(compiler_cmd: &str) -> bool {
+        let mut command = match Self::sanitizer_probe(compiler_cmd) {
+            Ok(command) => command,
+            Err(_) => return false,
+        };
+
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => return false,
+        };
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let write_result = stdin.write_all(b"int main() {}\n");
+            drop(stdin);
+            if write_result.is_err() {
+                let _ = child.wait();
+                return false;
+            }
+        }
+
+        match child.wait() {
+            Ok(status) => status.success(),
+            Err(_) => false,
+        }
+    }
+
     /// Builds a probe command testing whether `compiler_cmd` supports `-fsanitize=address,undefined`.
     fn sanitizer_probe(compiler_cmd: &str) -> Result<Command> {
         let mut command = Self::compiler_command(compiler_cmd)?;
         command.args(Self::SANITIZER_PROBE_FLAGS);
-        command.stdin(Stdio::null());
+        command.stdin(Stdio::piped());
         command.stdout(Stdio::null());
         command.stderr(Stdio::null());
         Ok(command)
