@@ -1,13 +1,99 @@
-use crate::core::compiler::Compiler;
+use crate::config::settings::Configuration;
+use crate::core::compiler::{BuildArguments, Compiler};
 use crate::core::runner::{ExecutionResult, Runner, RunnerFlags};
 use crate::parser::payload::TestCase;
-use crate::utils::paths::ProjectLayout;
+use crate::utils::paths::{PathUtilities, ProjectLayout};
 use crate::utils::ui::Ui;
 use anyhow::{Context, Result};
 use colored::Colorize;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Monotonic counter ensuring unique temporary output file names across concurrent checker runs.
+static NEXT_TEMP_OUTPUT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Options customizing test validation, case filtering, custom checkers, and stale binary rebuilds.
+#[derive(Debug, Clone, Default)]
+pub struct TestOptions {
+    /// Optional absolute/relative floating-point tolerance for numeric token comparisons.
+    pub eps: Option<f64>,
+    /// Whether non-numeric token comparisons ignore ASCII case differences.
+    pub ignore_case: bool,
+    /// Optional path to a custom checker source (`.cpp`) or executable binary.
+    pub checker: Option<PathBuf>,
+    /// Optional case ID filter restricting suite execution to a single test case.
+    pub case_filter: Option<String>,
+    /// Whether stale compiled binaries should be rebuilt automatically before running tests.
+    pub rebuild: bool,
+}
+
+/// Summary counts returned after running a test suite.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SuiteSummary {
+    /// Number of executed test cases that received an `AC` verdict.
+    pub passed: usize,
+    /// Total number of test cases executed in the suite run.
+    pub total: usize,
+}
+
+/// Compiled or prebuilt custom checker binary metadata for suite evaluation.
+#[derive(Debug, Clone)]
+struct PreparedChecker {
+    /// Path to the executable checker binary.
+    binary: PathBuf,
+    /// Whether the checker binary was compiled with ASan/UBSan instrumentation.
+    is_sanitizer: bool,
+}
+
+/// RAII guard for a temporary file storing solution stdout for custom checker verification.
+struct TempOutputFile {
+    /// Filesystem path of the temporary output file removed on drop.
+    path: PathBuf,
+}
+
+impl TempOutputFile {
+    /// Creates a unique file in `std::env::temp_dir()` containing `contents`.
+    fn create(contents: &str) -> Result<Self> {
+        let pid = std::process::id();
+        let base_dir = std::env::temp_dir();
+        loop {
+            let seq = NEXT_TEMP_OUTPUT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = base_dir.join(format!("argonaut_checker_actual_{pid}_{seq}.txt"));
+            let open_res = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path);
+            let mut file = match open_res {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Failed to create temporary checker output file: {}",
+                            path.display()
+                        )
+                    });
+                }
+            };
+            file.write_all(contents.as_bytes()).with_context(|| {
+                format!(
+                    "Failed to write temporary checker output file: {}",
+                    path.display()
+                )
+            })?;
+            return Ok(Self { path });
+        }
+    }
+}
+
+impl Drop for TempOutputFile {
+    /// Removes the temporary checker output file when the guard leaves scope.
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 /// Time and memory constraints extracted from problem header comments in a source file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -24,22 +110,72 @@ pub struct Tester;
 impl Tester {
     /// Resolves the test target binary, warns if stale, and runs its suite or interactive fallback.
     pub fn execute_test(target: Option<&str>, force_input: bool, no_input: bool) -> Result<()> {
-        let (binary, display) = Compiler::resolve_test_target(target)?;
+        Self::execute_test_with_options(
+            target,
+            force_input,
+            no_input,
+            TestOptions::default(),
+            &Configuration::default(),
+        )
+    }
+
+    /// Resolves the test target binary, handles stale rebuilds, and runs the suite with `options`.
+    pub fn execute_test_with_options(
+        target: Option<&str>,
+        force_input: bool,
+        no_input: bool,
+        options: TestOptions,
+        config: &Configuration,
+    ) -> Result<()> {
+        let (mut binary, display) = Compiler::resolve_test_target(target)?;
         Ui::section("Running Tests");
         Ui::meta("target", display);
         if let Some(source_path) = Compiler::is_binary_stale(&binary) {
-            Ui::warn(format!(
-                "Source {} is newer than binary {}; rebuild before trusting results.",
-                source_path.display(),
-                binary.display()
-            ));
+            if options.rebuild {
+                binary = Self::rebuild_stale_binary(&binary, &source_path, config)?;
+                Ui::ok("rebuilt stale binary");
+            } else {
+                Ui::warn(format!(
+                    "Source {} is newer than binary {}; rebuild before trusting results.",
+                    source_path.display(),
+                    binary.display()
+                ));
+            }
         }
-        let tests_run = Self::run_suite(&binary)?;
-        if tests_run > 0 {
+        let summary = Self::run_suite_report(&binary, &options)?;
+        if summary.total > 0 {
             return Ok(());
         }
         let use_file = Runner::resolve_input(&binary, force_input, no_input)?;
         Runner::run(&binary, use_file)
+    }
+
+    /// Rebuilds a stale `binary` from `source_path` preserving recorded metadata or falling back to `config`.
+    fn rebuild_stale_binary(
+        binary: &Path,
+        source_path: &Path,
+        config: &Configuration,
+    ) -> Result<PathBuf> {
+        let args = match Compiler::read_build_meta(binary) {
+            Some(meta) => BuildArguments::new()
+                .file(source_path)
+                .includes(&meta.include_dirs)
+                .cmd(meta.compiler)
+                .std(meta.std_version)
+                .mode(meta.mode)
+                .debug(meta.debug)
+                .log(config.build.log_file),
+            None => {
+                let include_dirs = PathUtilities::get_include_dirs(&[], config, source_path);
+                BuildArguments::new()
+                    .file(source_path)
+                    .includes(&include_dirs)
+                    .cmd(config.build.compiler.clone())
+                    .std(config.build.std)
+                    .log(config.build.log_file)
+            }
+        };
+        Compiler::build(args)
     }
 
     /// Saves sample test cases for `problem_name`, removing any pre-existing `in_*.txt` and `out_*.txt` files first.
@@ -107,36 +243,49 @@ impl Tester {
 
     /// Discovers and executes numbered `in_<id>.txt`/`out_<id>.txt` test pairs for `binary`.
     pub fn run_suite(binary: &Path) -> Result<usize> {
+        Self::run_suite_with_options(binary, &TestOptions::default())
+    }
+
+    /// Discovers and executes test cases for `binary` using `options`, returning total cases run.
+    pub fn run_suite_with_options(binary: &Path, options: &TestOptions) -> Result<usize> {
+        let summary = Self::run_suite_report(binary, options)?;
+        Ok(summary.total)
+    }
+
+    /// Discovers and executes test cases for `binary` using `options`, returning pass and total counts.
+    pub fn run_suite_report(binary: &Path, options: &TestOptions) -> Result<SuiteSummary> {
         let stem = binary.file_stem().unwrap_or_default().to_string_lossy();
         let layout = ProjectLayout::from_binary(binary);
         let test_directory = layout.tests_dir(&stem);
 
-        if !test_directory.exists() || !test_directory.is_dir() {
-            return Ok(0);
-        }
-
-        let mut test_cases = Vec::new();
-        if let Ok(entries) = fs::read_dir(&test_directory) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("in_") && name.ends_with(".txt") {
-                    let id = name
-                        .trim_start_matches("in_")
-                        .trim_end_matches(".txt")
-                        .to_string();
-                    let output_file = test_directory.join(format!("out_{}.txt", id));
-                    if output_file.exists() {
-                        test_cases.push((id, entry.path(), output_file));
-                    }
-                }
+        let mut test_cases = Self::discover_test_cases(&test_directory);
+        if let Some(ref requested_id) = options.case_filter {
+            let trimmed = requested_id.trim();
+            test_cases.retain(|(id, _, _)| id == trimmed);
+            if test_cases.is_empty() {
+                anyhow::bail!(
+                    "Requested test case '{}' was not found in {}",
+                    trimmed,
+                    test_directory.display()
+                );
             }
         }
 
         if test_cases.is_empty() {
-            return Ok(0);
+            return Ok(SuiteSummary::default());
         }
 
-        test_cases.sort_by_key(|(id, _, _)| id.parse::<u32>().unwrap_or(0));
+        let prepared_checker = match options.checker {
+            Some(ref checker_path) => {
+                let checker_bin = Self::prepare_checker(checker_path)?;
+                let is_sanitizer = Runner::is_sanitizer_binary(&checker_bin);
+                Some(PreparedChecker {
+                    binary: checker_bin,
+                    is_sanitizer,
+                })
+            }
+            None => None,
+        };
 
         let limits = Self::parse_problem_limits(binary);
         let is_san = Runner::is_sanitizer_binary(binary);
@@ -154,11 +303,27 @@ impl Tester {
         let total = test_cases.len();
 
         for (id, in_file, out_file) in &test_cases {
-            let expected = fs::read_to_string(out_file)?;
+            let expected = if prepared_checker.is_none() {
+                fs::read_to_string(out_file)?
+            } else {
+                String::new()
+            };
 
             match Runner::execute_captured(binary, in_file, flags) {
                 Ok(result) => {
-                    if Self::evaluate_case(binary, in_file, id, &result, &expected, limits, flags) {
+                    let accepted = Self::evaluate_case(
+                        binary,
+                        in_file,
+                        out_file,
+                        id,
+                        &result,
+                        &expected,
+                        limits,
+                        flags,
+                        options,
+                        prepared_checker.as_ref(),
+                    );
+                    if accepted {
                         passed += 1;
                     }
                 }
@@ -170,18 +335,72 @@ impl Tester {
         }
 
         Ui::test_summary(passed, total);
-        Ok(total)
+        Ok(SuiteSummary { passed, total })
+    }
+
+    /// Scans `test_directory` for paired `in_<id>.txt` and `out_<id>.txt` files sorted numerically.
+    fn discover_test_cases(test_directory: &Path) -> Vec<(String, PathBuf, PathBuf)> {
+        if !test_directory.exists() || !test_directory.is_dir() {
+            return Vec::new();
+        }
+
+        let mut test_cases = Vec::new();
+        if let Ok(entries) = fs::read_dir(test_directory) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let id = match name
+                    .strip_prefix("in_")
+                    .and_then(|s| s.strip_suffix(".txt"))
+                {
+                    Some(id) if !id.is_empty() => id.to_string(),
+                    _ => continue,
+                };
+                let output_file = test_directory.join(format!("out_{}.txt", id));
+                if output_file.exists() {
+                    test_cases.push((id, entry.path(), output_file));
+                }
+            }
+        }
+
+        test_cases.sort_by_key(|(id, _, _)| match id.parse::<u32>() {
+            Ok(numeric) => (false, numeric, String::new()),
+            Err(_) => (true, u32::MAX, id.clone()),
+        });
+        test_cases
+    }
+
+    /// Compiles a `.cpp` custom checker or validates an existing checker executable path.
+    fn prepare_checker(checker_path: &Path) -> Result<PathBuf> {
+        let is_cpp = checker_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cpp"));
+        if is_cpp {
+            return Compiler::build(BuildArguments::new().file(checker_path).cmd("g++").std(20));
+        }
+
+        if !checker_path.is_file() {
+            anyhow::bail!(
+                "Custom checker does not exist or is not a file: {}",
+                checker_path.display()
+            );
+        }
+        Ok(checker_path.to_path_buf())
     }
 
     /// Classifies a single test execution result, renders its UI row, and returns `true` for `AC`.
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_case(
         binary: &Path,
         in_file: &Path,
+        out_file: &Path,
         id: &str,
         result: &ExecutionResult,
         expected: &str,
         limits: ProblemLimits,
         flags: RunnerFlags,
+        options: &TestOptions,
+        checker: Option<&PreparedChecker>,
     ) -> bool {
         let time_ms = result.time_nanos as f64 / 1_000_000.0;
         let peak_kb = (result.peak_memory_kb > 0).then_some(result.peak_memory_kb);
@@ -207,13 +426,89 @@ impl Tester {
             return false;
         }
 
-        if Self::validate_output(&result.stdout, expected) {
+        if let Some(prepared) = checker {
+            return Self::evaluate_with_checker(
+                prepared,
+                in_file,
+                out_file,
+                id,
+                &result.stdout,
+                time_ms,
+                peak_kb,
+            );
+        }
+
+        if Self::validate_output_with_options(&result.stdout, expected, options) {
             Ui::test_result_with_mem(id, "AC", time_ms, peak_kb, "Accepted");
             return true;
         }
 
         Ui::test_result_with_mem(id, "WA", time_ms, peak_kb, "Wrong Answer");
         Ui::test_diff(&result.stdout, expected);
+        false
+    }
+
+    /// Runs a prepared custom checker binary with `<in> <actual> <expected>` arguments and renders the verdict.
+    fn evaluate_with_checker(
+        checker: &PreparedChecker,
+        in_file: &Path,
+        out_file: &Path,
+        id: &str,
+        actual_stdout: &str,
+        time_ms: f64,
+        peak_kb: Option<u64>,
+    ) -> bool {
+        let temp_actual = match TempOutputFile::create(actual_stdout) {
+            Ok(file) => file,
+            Err(error) => {
+                Ui::test_result_with_mem(id, "ERR", time_ms, peak_kb, "Checker Setup Failed");
+                println!("  {}", error.to_string().red());
+                return false;
+            }
+        };
+
+        let args = vec![
+            in_file.to_string_lossy().into_owned(),
+            temp_actual.path.to_string_lossy().into_owned(),
+            out_file.to_string_lossy().into_owned(),
+        ];
+        let checker_flags = RunnerFlags {
+            quiet_meta: true,
+            time_limit_ms: Some(10_000),
+            allow_threads: checker.is_sanitizer,
+            skip_rlimit_as: checker.is_sanitizer,
+            ..RunnerFlags::default()
+        };
+
+        let checker_result = match Runner::execute_captured_with_args(
+            &checker.binary,
+            &args,
+            in_file,
+            checker_flags,
+        ) {
+            Ok(res) => res,
+            Err(error) => {
+                Ui::test_result_with_mem(id, "ERR", time_ms, peak_kb, "Checker Execution Failed");
+                println!("  {}", error.to_string().red());
+                return false;
+            }
+        };
+
+        if !checker_result.timed_out && checker_result.status.success() {
+            Ui::test_result_with_mem(id, "AC", time_ms, peak_kb, "Accepted");
+            return true;
+        }
+
+        let desc = if checker_result.timed_out {
+            "Checker Timed Out"
+        } else {
+            "Wrong Answer"
+        };
+        Ui::test_result_with_mem(id, "WA", time_ms, peak_kb, desc);
+        let trimmed_stderr = checker_result.stderr.trim();
+        if !trimmed_stderr.is_empty() {
+            println!("{}", trimmed_stderr.dimmed());
+        }
         false
     }
 
@@ -244,11 +539,48 @@ impl Tester {
         }
     }
 
-    /// Compares `actual` and `expected` outputs token-by-token, ignoring whitespace differences.
-    fn validate_output(actual: &str, expected: &str) -> bool {
-        let actual_tokens = actual.split_whitespace();
-        let expected_tokens = expected.split_whitespace();
-        actual_tokens.eq(expected_tokens)
+    /// Compares `actual` and `expected` outputs token-by-token honoring `options.eps` and `options.ignore_case`.
+    pub fn validate_output_with_options(
+        actual: &str,
+        expected: &str,
+        options: &TestOptions,
+    ) -> bool {
+        let mut actual_tokens = actual.split_whitespace();
+        let mut expected_tokens = expected.split_whitespace();
+
+        loop {
+            match (actual_tokens.next(), expected_tokens.next()) {
+                (None, None) => return true,
+                (Some(act), Some(exp)) => {
+                    if !Self::tokens_match(act, exp, options) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Evaluates whether a single pair of output tokens matches under `options`.
+    fn tokens_match(actual: &str, expected: &str, options: &TestOptions) -> bool {
+        match options.eps {
+            Some(tol) => match (actual.parse::<f64>(), expected.parse::<f64>()) {
+                (Ok(a), Ok(b)) if a.is_finite() && b.is_finite() => {
+                    (a - b).abs() <= tol * 1.0_f64.max(b.abs())
+                }
+                _ => Self::compare_string_tokens(actual, expected, options.ignore_case),
+            },
+            None => Self::compare_string_tokens(actual, expected, options.ignore_case),
+        }
+    }
+
+    /// Compares two non-numeric output tokens using exact or ASCII case-insensitive equality.
+    fn compare_string_tokens(actual: &str, expected: &str, ignore_case: bool) -> bool {
+        if ignore_case {
+            actual.eq_ignore_ascii_case(expected)
+        } else {
+            actual == expected
+        }
     }
 
     /// Parses `Time Limit:` and `Memory Limit:` headers from the source file corresponding to `binary`.

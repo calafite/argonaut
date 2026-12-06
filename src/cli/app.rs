@@ -5,13 +5,14 @@ use std::path::PathBuf;
 
 use crate::bundler::{BundleStrategyKind, Bundler};
 use crate::config::settings::{ConfigManager, Configuration};
+use crate::core::cases::CaseManager;
 use crate::core::clean::Cleaner;
 use crate::core::compiler::Compiler;
 use crate::core::doctor::Doctor;
 use crate::core::formatter::Formatter;
 use crate::core::profiler::Profiler;
 use crate::core::scaffold::Scaffold;
-use crate::core::tester::Tester;
+use crate::core::tester::{TestOptions, Tester};
 use crate::parser::server::ProblemListener;
 
 /// Top-level Argonaut CLI parser dispatching subcommands.
@@ -38,19 +39,23 @@ impl Cli {
             Commands::Doctor(args) => args.execute(),
             Commands::Clean(args) => args.execute(),
             Commands::Config(args) => args.execute(),
+            Commands::Case(args) => args.execute(),
             other => {
                 let config = Configuration::load()?;
                 match other {
                     Commands::Build(args) => args.execute(&config),
                     Commands::Debug(args) => args.execute(&config),
-                    Commands::Test(args) => args.execute(),
+                    Commands::Test(args) => args.execute(&config),
                     Commands::New(args) => args.execute(&config),
                     Commands::Bundle(args) => args.execute(&config),
                     Commands::Format(args) => args.execute(),
                     Commands::Peek(args) => args.execute(&config),
                     Commands::Listen(args) => args.execute(&config),
                     Commands::Profile(args) => args.execute(&config),
-                    Commands::Doctor(_) | Commands::Clean(_) | Commands::Config(_) => {
+                    Commands::Doctor(_)
+                    | Commands::Clean(_)
+                    | Commands::Config(_)
+                    | Commands::Case(_) => {
                         unreachable!()
                     }
                 }
@@ -200,6 +205,14 @@ pub enum Commands {
     ///   argo config --init
     ///   argo config --init --force
     Config(ConfigArgs),
+
+    /// Add, list, or remove saved test cases for a problem
+    ///
+    /// EXAMPLES:
+    ///   argo case add -i in.txt -o out.txt
+    ///   argo case ls A
+    ///   argo case rm 2 A
+    Case(CaseArgs),
 }
 
 /// Arguments for the `argo build` subcommand.
@@ -273,12 +286,45 @@ pub struct TestArgs {
     /// Force interactive manual terminal input, skipping input.txt
     #[arg(long)]
     pub no_input: bool,
+
+    /// Absolute/relative tolerance for floating-point output comparison
+    #[arg(long)]
+    pub eps: Option<f64>,
+
+    /// Ignore ASCII case differences when comparing output tokens
+    #[arg(long)]
+    pub ignore_case: bool,
+
+    /// Custom checker (`.cpp` source or compiled executable) receiving `<in> <actual> <expected>`
+    #[arg(long, value_hint = ValueHint::FilePath)]
+    pub checker: Option<PathBuf>,
+
+    /// Run only the test case matching this ID
+    #[arg(long)]
+    pub case: Option<String>,
+
+    /// Rebuild stale binaries automatically before running tests
+    #[arg(short = 'r', long)]
+    pub rebuild: bool,
 }
 
 impl TestArgs {
-    /// Executes the `test` subcommand.
-    pub fn execute(self) -> Result<()> {
-        Tester::execute_test(self.target.as_deref(), self.input, self.no_input)
+    /// Executes the `test` subcommand using `config` and parsed test options.
+    pub fn execute(self, config: &Configuration) -> Result<()> {
+        let options = TestOptions {
+            eps: self.eps,
+            ignore_case: self.ignore_case,
+            checker: self.checker,
+            case_filter: self.case,
+            rebuild: self.rebuild,
+        };
+        Tester::execute_test_with_options(
+            self.target.as_deref(),
+            self.input,
+            self.no_input,
+            options,
+            config,
+        )
     }
 }
 
@@ -503,6 +549,63 @@ impl ConfigArgs {
     pub fn execute(self) -> Result<()> {
         ConfigManager::execute_config(self.init, self.path, self.show, self.force)
     }
+}
+
+/// Arguments for the `argo case` subcommand.
+#[derive(Args)]
+pub struct CaseArgs {
+    /// Test case management action to execute.
+    #[command(subcommand)]
+    pub command: CaseSubcommand,
+}
+
+impl CaseArgs {
+    /// Executes the selected `case` subcommand.
+    pub fn execute(self) -> Result<()> {
+        match self.command {
+            CaseSubcommand::Add {
+                target,
+                input,
+                output,
+            } => CaseManager::execute_add(target.as_deref(), input.as_deref(), output.as_deref()),
+            CaseSubcommand::Ls { target } => CaseManager::execute_ls(target.as_deref()),
+            CaseSubcommand::Rm { id, target } => CaseManager::execute_rm(target.as_deref(), &id),
+        }
+    }
+}
+
+/// Subcommands under `argo case` for managing saved test fixtures.
+#[derive(Subcommand)]
+pub enum CaseSubcommand {
+    /// Add a new numbered test case from files or stdin
+    Add {
+        /// Target binary or problem name (defaults to newest compiled binary)
+        #[arg(value_hint = ValueHint::FilePath)]
+        target: Option<String>,
+
+        /// Path to an input fixture file (reads from stdin when omitted)
+        #[arg(short = 'i', long = "input", value_hint = ValueHint::FilePath)]
+        input: Option<PathBuf>,
+
+        /// Path to an expected output file (writes empty output when omitted)
+        #[arg(short = 'o', long = "output", value_hint = ValueHint::FilePath)]
+        output: Option<PathBuf>,
+    },
+    /// List saved test cases with sizes and output previews
+    Ls {
+        /// Target binary or problem name (defaults to newest compiled binary)
+        #[arg(value_hint = ValueHint::FilePath)]
+        target: Option<String>,
+    },
+    /// Remove a saved test case by ID
+    Rm {
+        /// Test case ID to remove (e.g. '1', '2')
+        id: String,
+
+        /// Target binary or problem name (defaults to newest compiled binary)
+        #[arg(value_hint = ValueHint::FilePath)]
+        target: Option<String>,
+    },
 }
 
 /// Returns Clap ANSI styling configuration for CLI help and diagnostics.
