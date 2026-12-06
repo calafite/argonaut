@@ -8,7 +8,7 @@ use crate::config::settings::{ConfigManager, Configuration};
 use crate::core::cases::CaseManager;
 use crate::core::clean::Cleaner;
 use crate::core::compdb::CompDb;
-use crate::core::compiler::Compiler;
+use crate::core::compiler::{Compiler, PeekOptions};
 use crate::core::doctor::Doctor;
 use crate::core::formatter::Formatter;
 use crate::core::interact::{InteractConfig, Interactor};
@@ -506,21 +506,35 @@ pub struct PeekArgs {
     /// Optimization profile: 'default' (-O2), 'o3' (-O3), or 'ofast' (-O3 -ffast-math)
     #[arg(short = 'm', long = "mode")]
     pub mode: Option<String>,
+
+    /// Strip noisy assembler metadata directives and collapse blank lines
+    #[arg(long)]
+    pub clean: bool,
+
+    /// Demangle C++ symbols in emitted assembly via `c++filt`
+    #[arg(long)]
+    pub demangle: bool,
+
+    /// Compare emitted assembly against another optimization mode (e.g. `o3`, `ofast`)
+    #[arg(long, value_name = "MODE")]
+    pub compare: Option<String>,
 }
 
 impl PeekArgs {
     /// Executes the `peek` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
-        Compiler::execute_peek(
-            &self.file,
-            self.out.as_deref(),
-            self.debug,
-            self.reduced,
-            &self.include_dirs,
-            self.std,
-            self.mode.as_deref(),
-            config,
-        )
+        let options = PeekOptions {
+            out: self.out.as_deref(),
+            debug: self.debug,
+            reduced: self.reduced,
+            clean: self.clean,
+            demangle: self.demangle,
+            compare: self.compare.as_deref(),
+            include_dirs: &self.include_dirs,
+            std: self.std,
+            mode: self.mode.as_deref(),
+        };
+        Compiler::execute_peek_with_options(&self.file, options, config)
     }
 }
 
