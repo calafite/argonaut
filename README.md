@@ -32,7 +32,7 @@ sudo dnf install gcc-c++ gdb libseccomp-devel perf valgrind llvm clang-tools-ext
 Clone the repository and build using Cargo:
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/argonaut.git
+git clone https://github.com/calafite/argonaut.git
 cd argonaut
 cargo install --path .
 ```
