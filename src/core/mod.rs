@@ -8,6 +8,8 @@ pub mod compiler;
 pub mod doctor;
 /// C++ source formatting integration via `clang-format`.
 pub mod formatter;
+/// Interactive solution-vs-judge pipe relay and verdict classification (`argo interact`).
+pub mod interact;
 /// Microarchitectural and hardware performance counter profiling.
 pub mod profiler;
 /// Sandboxed process execution, timeout enforcement, and crash tracing.
@@ -16,5 +18,7 @@ pub mod runner;
 pub mod sandbox;
 /// Problem workspace scaffolding from templates or Competitive Companion payloads.
 pub mod scaffold;
+/// Concurrent differential stress testing against a brute-force reference (`argo stress`).
+pub mod stress;
 /// Automated sample test suite execution and verdict classification.
 pub mod tester;

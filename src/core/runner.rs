@@ -282,7 +282,7 @@ impl Runner {
     }
 
     /// Spawns a thread that drains all bytes from `reader` until EOF to avoid pipe deadlocks.
-    fn drain_pipe<R>(mut reader: R) -> thread::JoinHandle<io::Result<Vec<u8>>>
+    pub(crate) fn drain_pipe<R>(mut reader: R) -> thread::JoinHandle<io::Result<Vec<u8>>>
     where
         R: Read + Send + 'static,
     {
@@ -382,23 +382,16 @@ impl Runner {
         command.env("ASAN_OPTIONS", value);
     }
 
-    /// Configures a `Command` with deterministic thread envs, sanitizer env, pre-exec sandbox/limits, and stdio.
-    fn child_command(
-        binary: &Path,
-        use_file: bool,
-        input_file: &Path,
-        flags: RunnerFlags,
-    ) -> Result<Command> {
-        let mut child_command = Command::new(binary);
-
-        child_command.env("OMP_NUM_THREADS", "1");
-        child_command.env("MKL_NUM_THREADS", "1");
-        child_command.env("OPENBLAS_NUM_THREADS", "1");
-        child_command.env("VECLIB_MAXIMUM_THREADS", "1");
-        child_command.env("NUMEXPR_NUM_THREADS", "1");
+    /// Applies deterministic thread environment variables, sanitizer options, seccomp sandbox, and limits to `command`.
+    pub(crate) fn apply_runtime_sandbox(command: &mut Command, flags: RunnerFlags) {
+        command.env("OMP_NUM_THREADS", "1");
+        command.env("MKL_NUM_THREADS", "1");
+        command.env("OPENBLAS_NUM_THREADS", "1");
+        command.env("VECLIB_MAXIMUM_THREADS", "1");
+        command.env("NUMEXPR_NUM_THREADS", "1");
 
         #[cfg(target_os = "linux")]
-        Self::apply_sanitizer_env(&mut child_command);
+        Self::apply_sanitizer_env(command);
 
         #[cfg(unix)]
         {
@@ -418,9 +411,20 @@ impl Runner {
                     Self::apply_limits(memory_limit, skip_rlimit_as)?;
                     Ok(())
                 };
-                child_command.pre_exec(closure);
+                command.pre_exec(closure);
             }
         }
+    }
+
+    /// Configures a `Command` with deterministic thread envs, sanitizer env, pre-exec sandbox/limits, and stdio.
+    fn child_command(
+        binary: &Path,
+        use_file: bool,
+        input_file: &Path,
+        flags: RunnerFlags,
+    ) -> Result<Command> {
+        let mut child_command = Command::new(binary);
+        Self::apply_runtime_sandbox(&mut child_command, flags);
 
         if use_file {
             if !input_file.exists() {
