@@ -4,14 +4,17 @@ use clap::{Args, Parser, Subcommand, ValueHint};
 use std::path::PathBuf;
 
 use crate::bundler::{BundleStrategyKind, Bundler};
-use crate::config::settings::Configuration;
+use crate::config::settings::{ConfigManager, Configuration};
+use crate::core::clean::Cleaner;
 use crate::core::compiler::Compiler;
+use crate::core::doctor::Doctor;
 use crate::core::formatter::Formatter;
 use crate::core::profiler::Profiler;
 use crate::core::scaffold::Scaffold;
 use crate::core::tester::Tester;
 use crate::parser::server::ProblemListener;
 
+/// Top-level Argonaut CLI parser dispatching subcommands.
 #[derive(Parser)]
 #[command(name = "argo")]
 #[command(version = "0.5.0")]
@@ -23,28 +26,40 @@ automated crash stack traces, assembly inspection, and microarchitectural profil
 )]
 #[command(styles = styles())]
 pub struct Cli {
+    /// Selected subcommand and its parsed arguments.
     #[command(subcommand)]
     pub command: Commands,
 }
 
 impl Cli {
+    /// Dispatches the parsed subcommand against the active configuration.
     pub fn execute(self) -> Result<()> {
-        let config = Configuration::load()?;
-
         match self.command {
-            Commands::Build(args) => args.execute(&config),
-            Commands::Debug(args) => args.execute(&config),
-            Commands::Test(args) => args.execute(),
-            Commands::New(args) => args.execute(&config),
-            Commands::Bundle(args) => args.execute(&config),
-            Commands::Format(args) => args.execute(),
-            Commands::Peek(args) => args.execute(&config),
-            Commands::Listen(args) => args.execute(&config),
-            Commands::Profile(args) => args.execute(&config),
+            Commands::Doctor(args) => args.execute(),
+            Commands::Clean(args) => args.execute(),
+            Commands::Config(args) => args.execute(),
+            other => {
+                let config = Configuration::load()?;
+                match other {
+                    Commands::Build(args) => args.execute(&config),
+                    Commands::Debug(args) => args.execute(&config),
+                    Commands::Test(args) => args.execute(),
+                    Commands::New(args) => args.execute(&config),
+                    Commands::Bundle(args) => args.execute(&config),
+                    Commands::Format(args) => args.execute(),
+                    Commands::Peek(args) => args.execute(&config),
+                    Commands::Listen(args) => args.execute(&config),
+                    Commands::Profile(args) => args.execute(&config),
+                    Commands::Doctor(_) | Commands::Clean(_) | Commands::Config(_) => {
+                        unreachable!()
+                    }
+                }
+            }
         }
     }
 }
 
+/// Available `argo` subcommands.
 #[derive(Subcommand)]
 pub enum Commands {
     /// Compile a solution in release mode (-O2/O3/Ofast)
@@ -156,8 +171,38 @@ pub enum Commands {
     ///   argo profile                           # Profiles the newest binary with default input
     ///   argo profile A -i custom_large_in.txt  # Feeds a custom benchmark input
     Profile(ProfileArgs),
+
+    /// Check compiler, debugger, profiler, and clipboard toolchain availability
+    ///
+    /// Probes required and optional tools on PATH, reports Linux perf_event_paranoid
+    /// permissions, and summarizes available clipboard utilities.
+    ///
+    /// EXAMPLES:
+    ///   argo doctor
+    Doctor(DoctorArgs),
+
+    /// Remove regenerable build artifacts or entire `.argo` cache directories
+    ///
+    /// By default removes compiled binaries, assembly files, error logs, metadata, and
+    /// helper scripts inside `.argo/` while preserving saved test suites and profile baselines.
+    ///
+    /// EXAMPLES:
+    ///   argo clean
+    ///   argo clean --dry-run
+    ///   argo clean --all --recursive
+    Clean(CleanArgs),
+
+    /// Initialize, locate, or inspect the active `Config.toml`
+    ///
+    /// EXAMPLES:
+    ///   argo config
+    ///   argo config --path
+    ///   argo config --init
+    ///   argo config --init --force
+    Config(ConfigArgs),
 }
 
+/// Arguments for the `argo build` subcommand.
 #[derive(Args)]
 pub struct BuildArgs {
     /// Source file to compile (.cpp, .s, or .asm)
@@ -178,6 +223,7 @@ pub struct BuildArgs {
 }
 
 impl BuildArgs {
+    /// Executes the `build` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
         Compiler::execute_build(
             &self.file,
@@ -189,6 +235,7 @@ impl BuildArgs {
     }
 }
 
+/// Arguments for the `argo debug` subcommand.
 #[derive(Args)]
 pub struct DebugArgs {
     /// Source file to compile with debug flags and runtime sanitizers
@@ -205,11 +252,13 @@ pub struct DebugArgs {
 }
 
 impl DebugArgs {
+    /// Executes the `debug` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
         Compiler::execute_debug(&self.file, &self.include_dirs, self.std, config)
     }
 }
 
+/// Arguments for the `argo test` subcommand.
 #[derive(Args)]
 pub struct TestArgs {
     /// Target binary or problem name (e.g. 'A', '1900B', 'solution.cpp').
@@ -227,6 +276,7 @@ pub struct TestArgs {
 }
 
 impl TestArgs {
+    /// Executes the `test` subcommand.
     pub fn execute(self) -> Result<()> {
         Tester::execute_test(self.target.as_deref(), self.input, self.no_input)
     }
@@ -293,6 +343,7 @@ impl BundleArgs {
     }
 }
 
+/// Arguments for the `argo format` subcommand.
 #[derive(Args)]
 pub struct FormatArgs {
     /// C++ file to format
@@ -301,18 +352,20 @@ pub struct FormatArgs {
 }
 
 impl FormatArgs {
+    /// Executes the `format` subcommand.
     pub fn execute(self) -> Result<()> {
         Formatter::execute_format(&self.file)
     }
 }
 
+/// Arguments for the `argo peek` subcommand.
 #[derive(Args)]
 pub struct PeekArgs {
     /// C++ source file to compile to assembly
     #[arg(value_hint = ValueHint::FilePath)]
     pub file: PathBuf,
 
-    /// Custom output destination path [default: <stem>.s]
+    /// Custom output destination path (default: `<stem>.s`)
     #[arg(short, long)]
     pub out: Option<PathBuf>,
 
@@ -338,6 +391,7 @@ pub struct PeekArgs {
 }
 
 impl PeekArgs {
+    /// Executes the `peek` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
         Compiler::execute_peek(
             &self.file,
@@ -352,6 +406,7 @@ impl PeekArgs {
     }
 }
 
+/// Arguments for the `argo listen` subcommand.
 #[derive(Args)]
 pub struct ListenArgs {
     /// Port to listen on for incoming Competitive Companion HTTP requests
@@ -364,11 +419,13 @@ pub struct ListenArgs {
 }
 
 impl ListenArgs {
+    /// Executes the `listen` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
         ProblemListener::execute_listen(self.port, self.short, config)
     }
 }
 
+/// Arguments for the `argo profile` subcommand.
 #[derive(Args)]
 pub struct ProfileArgs {
     /// Binary or problem name to profile (defaults to the newest compiled binary)
@@ -381,11 +438,74 @@ pub struct ProfileArgs {
 }
 
 impl ProfileArgs {
+    /// Executes the `profile` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
         Profiler::execute_profile(self.target.as_deref(), self.input.as_deref(), config)
     }
 }
 
+/// Arguments for the `argo doctor` subcommand.
+#[derive(Args)]
+pub struct DoctorArgs;
+
+impl DoctorArgs {
+    /// Executes the `doctor` subcommand.
+    pub fn execute(self) -> Result<()> {
+        Doctor::execute_doctor()
+    }
+}
+
+/// Arguments for the `argo clean` subcommand.
+#[derive(Args)]
+pub struct CleanArgs {
+    /// Delete entire `.argo` directories, including saved tests and profile baselines
+    #[arg(long)]
+    pub all: bool,
+
+    /// Recursively discover `.argo` caches in nested subdirectories
+    #[arg(short = 'r', long)]
+    pub recursive: bool,
+
+    /// Preview removable caches and byte counts without deleting files
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl CleanArgs {
+    /// Executes the `clean` subcommand.
+    pub fn execute(self) -> Result<()> {
+        Cleaner::execute_clean(self.all, self.recursive, self.dry_run)
+    }
+}
+
+/// Arguments for the `argo config` subcommand.
+#[derive(Args)]
+pub struct ConfigArgs {
+    /// Create a default `Config.toml` at the platform configuration path
+    #[arg(long)]
+    pub init: bool,
+
+    /// Print the resolved `Config.toml` filesystem path
+    #[arg(long)]
+    pub path: bool,
+
+    /// Display the active configuration serialized as TOML
+    #[arg(long)]
+    pub show: bool,
+
+    /// Overwrite an existing `Config.toml` when used with `--init`
+    #[arg(short = 'f', long)]
+    pub force: bool,
+}
+
+impl ConfigArgs {
+    /// Executes the `config` subcommand.
+    pub fn execute(self) -> Result<()> {
+        ConfigManager::execute_config(self.init, self.path, self.show, self.force)
+    }
+}
+
+/// Returns Clap ANSI styling configuration for CLI help and diagnostics.
 fn styles() -> Styles {
     Styles::styled()
         .header(AnsiColor::Yellow.on_default() | Effects::BOLD)
