@@ -8,7 +8,66 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+/// Monotonic counter used to construct collision-free temporary file paths.
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Options controlling `argo peek` assembly generation, filtering, demangling, and mode comparison.
+#[derive(Debug, Clone, Default)]
+pub struct PeekOptions<'a> {
+    /// Optional custom destination path for emitted assembly (defaults to `<stem>.s`).
+    pub out: Option<&'a Path>,
+    /// Keep debug flags and sanitizer instrumentation when compiling to assembly.
+    pub debug: bool,
+    /// Cross-compile to RISC-V 64 for compact, readable assembly output.
+    pub reduced: bool,
+    /// Strip assembler metadata directives and collapse excess blank lines.
+    pub clean: bool,
+    /// Demangle C++ symbol names using `c++filt`.
+    pub demangle: bool,
+    /// Optional secondary optimization mode to diff against the primary mode.
+    pub compare: Option<&'a str>,
+    /// Additional `-I` include directories supplied by the caller.
+    pub include_dirs: &'a [String],
+    /// Optional C++ standard version override (e.g., `17`, `20`, `23`).
+    pub std: Option<u32>,
+    /// Optional optimization profile override (`default`, `o3`, or `ofast`).
+    pub mode: Option<&'a str>,
+}
+
+/// RAII guard that removes registered temporary files when dropped.
+struct TempFileGuard {
+    /// Filesystem paths scheduled for removal on drop.
+    paths: Vec<PathBuf>,
+}
+
+impl TempFileGuard {
+    /// Wraps `paths` so every file is removed when the guard leaves scope.
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self { paths }
+    }
+}
+
+impl Drop for TempFileGuard {
+    /// Removes all tracked temporary files, ignoring cleanup errors.
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Line-level edit operation produced by the pure-Rust LCS diff engine.
+enum DiffOp<'a> {
+    /// Line present identically in both inputs.
+    Equal(&'a str),
+    /// Line removed from the left input.
+    Delete(&'a str),
+    /// Line added in the right input.
+    Insert(&'a str),
+}
 
 /// Coordinates C++ and assembly compilation, diagnostics, sanitizer probing, and binary target resolution.
 pub struct Compiler;
@@ -259,17 +318,37 @@ impl Compiler {
         mode_override: Option<&str>,
         config: &crate::config::settings::Configuration,
     ) -> Result<()> {
+        let options = PeekOptions {
+            out,
+            debug,
+            reduced,
+            clean: false,
+            demangle: false,
+            compare: None,
+            include_dirs: cli_includes,
+            std: std_override,
+            mode: mode_override,
+        };
+        Self::execute_peek_with_options(file, options, config)
+    }
+
+    /// Emits assembly for `file` or diffs two optimization modes according to `options`.
+    pub fn execute_peek_with_options(
+        file: &Path,
+        options: PeekOptions<'_>,
+        config: &crate::config::settings::Configuration,
+    ) -> Result<()> {
         if Self::is_assembly(file) {
             anyhow::bail!("Cannot peek assembly output of a pure assembly file.");
         }
 
-        let std_version = std_override.unwrap_or(config.build.std);
-        let directories = PathUtilities::get_include_dirs(cli_includes, config, file);
+        let std_version = options.std.unwrap_or(config.build.std);
+        let directories = PathUtilities::get_include_dirs(options.include_dirs, config, file);
 
         Ui::section("Assembly Peek");
         Ui::meta("source", file.display());
 
-        let compiler = if reduced {
+        let compiler = if options.reduced {
             Self::cross_compiler(&config.build.compiler)
         } else {
             config.build.compiler.clone()
@@ -278,18 +357,484 @@ impl Compiler {
         Ui::meta("compiler", &compiler);
         Ui::meta("std", format!("C++{}", std_version));
 
-        let mode = mode_override.unwrap_or_default().to_lowercase();
+        if let Some(other_mode) = options.compare {
+            return Self::compare_peek_modes(
+                file,
+                &compiler,
+                std_version,
+                &directories,
+                &options,
+                other_mode,
+                config.build.log_file,
+            );
+        }
 
-        let args = BuildArguments::new()
+        let mode = options.mode.unwrap_or_default().to_lowercase();
+        let args = Self::build_peek_arguments(
+            file,
+            options.debug,
+            &directories,
+            &compiler,
+            std_version,
+            config.build.log_file,
+            &mode,
+        );
+
+        let output_path = Self::peek(args, options.out)?;
+        if options.clean || options.demangle {
+            let raw = fs::read_to_string(&output_path).with_context(|| {
+                format!(
+                    "Failed to read emitted assembly file {}",
+                    output_path.display()
+                )
+            })?;
+            let processed = Self::postprocess_assembly(&raw, options.clean, options.demangle);
+            fs::write(&output_path, processed).with_context(|| {
+                format!(
+                    "Failed to write processed assembly file {}",
+                    output_path.display()
+                )
+            })?;
+        }
+
+        Ok(())
+    }
+
+    /// Constructs `BuildArguments` configured for emitting assembly for a peek invocation.
+    fn build_peek_arguments(
+        file: &Path,
+        debug: bool,
+        directories: &[PathBuf],
+        compiler: &str,
+        std_version: u32,
+        log_file: bool,
+        mode: &str,
+    ) -> BuildArguments {
+        BuildArguments::new()
             .file(file)
             .debug(debug)
-            .includes(&directories)
-            .cmd(compiler.clone())
+            .includes(directories)
+            .cmd(compiler)
             .std(std_version)
-            .log(config.build.log_file)
-            .mode(mode);
+            .log(log_file)
+            .mode(mode)
+    }
 
-        Self::peek(args, out).map(|_| ())
+    /// Compiles both the primary mode and `other_mode` to temporary `.s` files, applies cleanup/demangling, and prints the unified diff.
+    fn compare_peek_modes(
+        file: &Path,
+        compiler: &str,
+        std_version: u32,
+        directories: &[PathBuf],
+        options: &PeekOptions<'_>,
+        other_mode: &str,
+        log_file: bool,
+    ) -> Result<()> {
+        let primary_label = match options.mode {
+            Some(mode) if !mode.is_empty() => mode,
+            _ => "default",
+        };
+        Ui::meta("compare", format!("{primary_label} vs {other_mode}"));
+
+        let left_path = Self::unique_temp_path("peek_compare_left", "s");
+        let right_path = Self::unique_temp_path("peek_compare_right", "s");
+        let _guard = TempFileGuard::new(vec![left_path.clone(), right_path.clone()]);
+
+        let left_args = Self::build_peek_arguments(
+            file,
+            options.debug,
+            directories,
+            compiler,
+            std_version,
+            log_file,
+            &primary_label.to_lowercase(),
+        );
+        let right_args = Self::build_peek_arguments(
+            file,
+            options.debug,
+            directories,
+            compiler,
+            std_version,
+            log_file,
+            &other_mode.to_lowercase(),
+        );
+
+        Self::peek(left_args, Some(&left_path))?;
+        Self::peek(right_args, Some(&right_path))?;
+
+        let left_raw = fs::read_to_string(&left_path).with_context(|| {
+            format!(
+                "Failed to read temporary assembly file {}",
+                left_path.display()
+            )
+        })?;
+        let right_raw = fs::read_to_string(&right_path).with_context(|| {
+            format!(
+                "Failed to read temporary assembly file {}",
+                right_path.display()
+            )
+        })?;
+
+        let left_asm = Self::postprocess_assembly(&left_raw, options.clean, options.demangle);
+        let right_asm = Self::postprocess_assembly(&right_raw, options.clean, options.demangle);
+        let diff = Self::diff_assembly(&left_asm, &right_asm, primary_label, other_mode);
+
+        if diff.is_empty() {
+            Ui::ok("assembly outputs are identical");
+        } else {
+            println!();
+            Self::print_colored_diff(&diff);
+        }
+
+        Ok(())
+    }
+
+    /// Applies optional metadata cleaning and C++ symbol demangling to emitted assembly text.
+    fn postprocess_assembly(asm: &str, clean: bool, demangle: bool) -> String {
+        let cleaned = if clean {
+            Self::clean_assembly(asm)
+        } else {
+            asm.to_string()
+        };
+        if demangle {
+            Self::demangle_assembly(&cleaned)
+        } else {
+            cleaned
+        }
+    }
+
+    /// Prints unified diff text with colorized `-`, `+`, `@@`, and header lines.
+    fn print_colored_diff(diff: &str) {
+        for line in diff.lines() {
+            if line.starts_with("--- ") || line.starts_with("+++ ") {
+                println!("{}", line.bold());
+            } else if line.starts_with("@@") {
+                println!("{}", line.cyan());
+            } else if line.starts_with('-') {
+                println!("{}", line.red());
+            } else if line.starts_with('+') {
+                println!("{}", line.green());
+            } else {
+                println!("{line}");
+            }
+        }
+    }
+
+    /// Strips noisy assembler metadata directives and collapses consecutive blank lines to at most two newlines.
+    pub fn clean_assembly(asm: &str) -> String {
+        let mut kept: Vec<&str> = Vec::new();
+        let mut blank_run: usize = 0;
+
+        for line in asm.lines() {
+            let trimmed = line.trim_start();
+            if Self::is_noisy_assembly_line(trimmed) {
+                continue;
+            }
+
+            if trimmed.is_empty() {
+                if !kept.is_empty() && blank_run == 0 {
+                    blank_run = 1;
+                    kept.push("");
+                }
+            } else {
+                blank_run = 0;
+                kept.push(line);
+            }
+        }
+
+        while matches!(kept.last(), Some(last) if last.is_empty()) {
+            kept.pop();
+        }
+
+        if kept.is_empty() {
+            return String::new();
+        }
+
+        let mut cleaned = kept.join("\n");
+        if asm.ends_with('\n') {
+            cleaned.push('\n');
+        }
+        cleaned
+    }
+
+    /// Returns `true` when `trimmed` is a noisy compiler metadata directive that should be stripped.
+    fn is_noisy_assembly_line(trimmed: &str) -> bool {
+        trimmed.starts_with(".cfi_")
+            || Self::has_directive_prefix(trimmed, ".file")
+            || Self::has_directive_prefix(trimmed, ".loc")
+            || Self::has_directive_prefix(trimmed, ".ident")
+            || Self::has_directive_prefix(trimmed, ".addrsig")
+            || Self::has_directive_prefix(trimmed, ".addrsig_sym")
+            || Self::has_directive_prefix(trimmed, ".size")
+            || Self::has_directive_prefix(trimmed, ".type")
+            || trimmed.starts_with(".section .note.")
+            || trimmed.starts_with(".section\t.note.")
+    }
+
+    /// Checks whether `line` begins with `directive` followed by whitespace or end-of-line.
+    fn has_directive_prefix(line: &str, directive: &str) -> bool {
+        match line.strip_prefix(directive) {
+            Some(rest) => rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t'),
+            None => false,
+        }
+    }
+
+    /// Demangles C++ symbols in `asm` via `c++filt`, warning and returning `asm` unchanged on failure.
+    pub fn demangle_assembly(asm: &str) -> String {
+        if asm.is_empty() {
+            return String::new();
+        }
+
+        let mut child = match Command::new("c++filt")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => {
+                Ui::warn("c++filt not found on PATH; keeping mangled symbols");
+                return asm.to_string();
+            }
+        };
+
+        let stdin = child.stdin.take();
+        let (output_res, write_err) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || match stdin {
+                Some(mut pipe) => pipe.write_all(asm.as_bytes()).is_err(),
+                None => false,
+            });
+            let output_res = child.wait_with_output();
+            let write_err = writer.join().unwrap_or(true);
+            (output_res, write_err)
+        });
+
+        let output = match output_res {
+            Ok(output) if !write_err && output.status.success() => output,
+            _ => {
+                Ui::warn("c++filt failed; keeping mangled symbols");
+                return asm.to_string();
+            }
+        };
+
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// Computes a unified diff between `left` and `right` using system `diff -u` or pure-Rust LCS fallback.
+    pub fn diff_assembly(left: &str, right: &str, left_label: &str, right_label: &str) -> String {
+        if left == right {
+            return String::new();
+        }
+
+        let left_path = Self::unique_temp_path("peek_diff_left", "s");
+        let right_path = Self::unique_temp_path("peek_diff_right", "s");
+        let _guard = TempFileGuard::new(vec![left_path.clone(), right_path.clone()]);
+
+        if fs::write(&left_path, left).is_err() || fs::write(&right_path, right).is_err() {
+            return Self::diff_assembly_fallback(left, right, left_label, right_label);
+        }
+
+        let output = Command::new("diff")
+            .args(["-u", "--label", left_label, "--label", right_label])
+            .arg(&left_path)
+            .arg(&right_path)
+            .output();
+
+        match output {
+            Ok(out) if matches!(out.status.code(), Some(0) | Some(1)) => {
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            }
+            _ => Self::diff_assembly_fallback(left, right, left_label, right_label),
+        }
+    }
+
+    /// Computes a unified diff in pure Rust using longest common subsequence line alignment.
+    pub fn diff_assembly_fallback(
+        left: &str,
+        right: &str,
+        left_label: &str,
+        right_label: &str,
+    ) -> String {
+        if left == right {
+            return String::new();
+        }
+
+        let left_lines: Vec<&str> = left.lines().collect();
+        let right_lines: Vec<&str> = right.lines().collect();
+        let ops = Self::build_diff_ops(&left_lines, &right_lines);
+        Self::format_unified_hunks(&ops, left_label, right_label)
+    }
+
+    /// Builds a line-level edit script between `left_lines` and `right_lines` via prefix/suffix trimming and LCS DP.
+    fn build_diff_ops<'a>(left_lines: &[&'a str], right_lines: &[&'a str]) -> Vec<DiffOp<'a>> {
+        let mut prefix_len = 0;
+        while prefix_len < left_lines.len()
+            && prefix_len < right_lines.len()
+            && left_lines[prefix_len] == right_lines[prefix_len]
+        {
+            prefix_len += 1;
+        }
+
+        let mut suffix_len = 0;
+        while suffix_len < left_lines.len() - prefix_len
+            && suffix_len < right_lines.len() - prefix_len
+            && left_lines[left_lines.len() - 1 - suffix_len]
+                == right_lines[right_lines.len() - 1 - suffix_len]
+        {
+            suffix_len += 1;
+        }
+
+        let mid_left = &left_lines[prefix_len..left_lines.len() - suffix_len];
+        let mid_right = &right_lines[prefix_len..right_lines.len() - suffix_len];
+        let m = mid_left.len();
+        let n = mid_right.len();
+        let cols = n + 1;
+        let mut dp = vec![0u32; (m + 1) * cols];
+
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                if mid_left[i] == mid_right[j] {
+                    dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1;
+                } else {
+                    let down = dp[(i + 1) * cols + j];
+                    let right = dp[i * cols + (j + 1)];
+                    dp[i * cols + j] = down.max(right);
+                }
+            }
+        }
+
+        let mut ops = Vec::with_capacity(left_lines.len() + right_lines.len());
+        for line in &left_lines[..prefix_len] {
+            ops.push(DiffOp::Equal(line));
+        }
+
+        let mut i = 0;
+        let mut j = 0;
+        while i < m && j < n {
+            if mid_left[i] == mid_right[j] {
+                ops.push(DiffOp::Equal(mid_left[i]));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                ops.push(DiffOp::Delete(mid_left[i]));
+                i += 1;
+            } else {
+                ops.push(DiffOp::Insert(mid_right[j]));
+                j += 1;
+            }
+        }
+        while i < m {
+            ops.push(DiffOp::Delete(mid_left[i]));
+            i += 1;
+        }
+        while j < n {
+            ops.push(DiffOp::Insert(mid_right[j]));
+            j += 1;
+        }
+
+        for line in &left_lines[left_lines.len() - suffix_len..] {
+            ops.push(DiffOp::Equal(line));
+        }
+
+        ops
+    }
+
+    /// Groups `ops` into unified diff hunks with 3 lines of context and formats `---`/`+++`/`@@` headers.
+    fn format_unified_hunks(ops: &[DiffOp<'_>], left_label: &str, right_label: &str) -> String {
+        const CONTEXT: usize = 3;
+
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for (idx, op) in ops.iter().enumerate() {
+            if matches!(op, DiffOp::Equal(_)) {
+                continue;
+            }
+            let win_start = idx.saturating_sub(CONTEXT);
+            let win_end = (idx + CONTEXT + 1).min(ops.len());
+            match ranges.last_mut() {
+                Some(last) if last.1 >= win_start => {
+                    last.1 = win_end;
+                    continue;
+                }
+                _ => {}
+            }
+            ranges.push((win_start, win_end));
+        }
+
+        if ranges.is_empty() {
+            return String::new();
+        }
+
+        let mut left_at = Vec::with_capacity(ops.len() + 1);
+        let mut right_at = Vec::with_capacity(ops.len() + 1);
+        let mut l_pos = 0usize;
+        let mut r_pos = 0usize;
+        left_at.push(l_pos);
+        right_at.push(r_pos);
+        for op in ops {
+            match op {
+                DiffOp::Equal(_) => {
+                    l_pos += 1;
+                    r_pos += 1;
+                }
+                DiffOp::Delete(_) => {
+                    l_pos += 1;
+                }
+                DiffOp::Insert(_) => {
+                    r_pos += 1;
+                }
+            }
+            left_at.push(l_pos);
+            right_at.push(r_pos);
+        }
+
+        let mut out = String::new();
+        out.push_str(&format!("--- {left_label}\n+++ {right_label}\n"));
+
+        for (h_start, h_end) in ranges {
+            let l_count = left_at[h_end] - left_at[h_start];
+            let r_count = right_at[h_end] - right_at[h_start];
+            let l_start = if l_count == 0 {
+                left_at[h_start]
+            } else {
+                left_at[h_start] + 1
+            };
+            let r_start = if r_count == 0 {
+                right_at[h_start]
+            } else {
+                right_at[h_start] + 1
+            };
+            out.push_str(&format!(
+                "@@ -{l_start},{l_count} +{r_start},{r_count} @@\n"
+            ));
+
+            for op in &ops[h_start..h_end] {
+                match op {
+                    DiffOp::Equal(line) => {
+                        out.push(' ');
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                    DiffOp::Delete(line) => {
+                        out.push('-');
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                    DiffOp::Insert(line) => {
+                        out.push('+');
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Generates a unique temporary file path in `std::env::temp_dir()` for internal compiler helpers.
+    fn unique_temp_path(tag: &str, ext: &str) -> PathBuf {
+        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("argonaut_{tag}_{}_{seq}.{ext}", std::process::id()))
     }
 
     /// Prints build section header and source/compiler metadata to the terminal UI.
