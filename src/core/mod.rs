@@ -2,6 +2,8 @@
 pub mod cases;
 /// Cache cleanup service for `.argo` artifacts and test directories.
 pub mod clean;
+/// Clang compilation database (`compile_commands.json`) generation service (`argo compdb`).
+pub mod compdb;
 /// C++ and assembly compilation, metadata tracking, and cross-compiler resolution.
 pub mod compiler;
 /// Toolchain and environment diagnostics service (`argo doctor`).
@@ -10,6 +12,8 @@ pub mod doctor;
 pub mod formatter;
 /// Interactive solution-vs-judge pipe relay and verdict classification (`argo interact`).
 pub mod interact;
+/// Precompiled header (`<bits/stdc++.h>`) detection, caching, and compilation service.
+pub mod pch;
 /// Microarchitectural and hardware performance counter profiling.
 pub mod profiler;
 /// Sandboxed process execution, timeout enforcement, and crash tracing.

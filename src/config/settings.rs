@@ -44,6 +44,9 @@ pub struct BuildConfig {
     /// Persist compiler warnings and errors to `.argo/<stem>.errors` when enabled.
     #[serde(default)]
     pub log_file: bool,
+    /// Enable precompiled header (`<bits/stdc++.h>`) caching during builds.
+    #[serde(default)]
+    pub pch: bool,
 }
 
 /// Returns the default C++ compiler command (`g++`).
@@ -62,13 +65,14 @@ fn config_path(project_dirs: ProjectDirs) -> PathBuf {
 }
 
 impl Default for BuildConfig {
-    /// Constructs default build settings (`g++`, C++20, no extra include dirs, no log file).
+    /// Constructs default build settings (`g++`, C++20, no extra include dirs, no log file, no PCH).
     fn default() -> Self {
         Self {
             include_dirs: Vec::new(),
             compiler: default_compiler(),
             std: default_std(),
             log_file: false,
+            pch: false,
         }
     }
 }

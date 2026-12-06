@@ -7,6 +7,7 @@ use crate::bundler::{BundleStrategyKind, Bundler};
 use crate::config::settings::{ConfigManager, Configuration};
 use crate::core::cases::CaseManager;
 use crate::core::clean::Cleaner;
+use crate::core::compdb::CompDb;
 use crate::core::compiler::Compiler;
 use crate::core::doctor::Doctor;
 use crate::core::formatter::Formatter;
@@ -56,6 +57,7 @@ impl Cli {
                     Commands::Profile(args) => args.execute(&config),
                     Commands::Stress(args) => args.execute(&config),
                     Commands::Interact(args) => args.execute(&config),
+                    Commands::Compdb(args) => args.execute(&config),
                     Commands::Doctor(_)
                     | Commands::Clean(_)
                     | Commands::Config(_)
@@ -238,6 +240,17 @@ pub enum Commands {
     ///   argo interact sol.cpp interactor.cpp
     ///   argo interact sol.cpp interactor.cpp --time-limit 2000 --args 42
     Interact(InteractArgs),
+
+    /// Generate a `compile_commands.json` database for LSP and clangd integration
+    ///
+    /// Recursively scans the workspace for `.cpp` translation units (skipping `.git`,
+    /// `.argo`, and `target`) and writes Clang compilation database entries using the
+    /// active compiler, standard, warning flags, and resolved include paths.
+    ///
+    /// EXAMPLES:
+    ///   argo compdb
+    ///   argo compdb --dir ./contests -o ./compile_commands.json
+    Compdb(CompdbArgs),
 }
 
 /// Arguments for the `argo build` subcommand.
@@ -258,16 +271,26 @@ pub struct BuildArgs {
     /// Optimization profile: 'default' (-O2), 'o3' (-O3), or 'ofast' (-O3 -ffast-math)
     #[arg(short = 'm', long = "mode")]
     pub mode: Option<String>,
+
+    /// Enable `<bits/stdc++.h>` precompiled header caching for this build
+    #[arg(long, conflicts_with = "no_pch")]
+    pub pch: bool,
+
+    /// Disable precompiled header caching even if enabled in configuration
+    #[arg(long)]
+    pub no_pch: bool,
 }
 
 impl BuildArgs {
     /// Executes the `build` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
-        Compiler::execute_build(
+        let pch_override = resolve_pch_override(self.pch, self.no_pch);
+        Compiler::execute_build_with_pch(
             &self.file,
             &self.include_dirs,
             self.std,
             self.mode.as_deref(),
+            pch_override,
             config,
         )
     }
@@ -287,12 +310,27 @@ pub struct DebugArgs {
     /// C++ Standard version [default: 20] (e.g. 17, 20, 23)
     #[arg(short = 's', long = "std")]
     pub std: Option<u32>,
+
+    /// Enable `<bits/stdc++.h>` precompiled header caching for this build
+    #[arg(long, conflicts_with = "no_pch")]
+    pub pch: bool,
+
+    /// Disable precompiled header caching even if enabled in configuration
+    #[arg(long)]
+    pub no_pch: bool,
 }
 
 impl DebugArgs {
     /// Executes the `debug` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
-        Compiler::execute_debug(&self.file, &self.include_dirs, self.std, config)
+        let pch_override = resolve_pch_override(self.pch, self.no_pch);
+        Compiler::execute_debug_with_pch(
+            &self.file,
+            &self.include_dirs,
+            self.std,
+            pch_override,
+            config,
+        )
     }
 }
 
@@ -742,6 +780,36 @@ impl InteractArgs {
             interactor_args: self.args,
         };
         Interactor::execute_interact(interact_config, config)
+    }
+}
+
+/// Arguments for the `argo compdb` subcommand.
+#[derive(Args)]
+pub struct CompdbArgs {
+    /// Root workspace directory to scan recursively for `.cpp` files (defaults to `.`)
+    #[arg(long, value_hint = ValueHint::DirPath)]
+    pub dir: Option<PathBuf>,
+
+    /// Destination path for `compile_commands.json` (defaults to `<dir>/compile_commands.json`)
+    #[arg(short = 'o', long = "out", value_hint = ValueHint::FilePath)]
+    pub out: Option<PathBuf>,
+}
+
+impl CompdbArgs {
+    /// Executes the `compdb` subcommand using the resolved configuration.
+    pub fn execute(self, config: &Configuration) -> Result<()> {
+        CompDb::execute_compdb(self.dir.as_deref(), self.out.as_deref(), config)
+    }
+}
+
+/// Converts mutually exclusive `--pch` and `--no-pch` CLI flags into an optional override.
+fn resolve_pch_override(pch: bool, no_pch: bool) -> Option<bool> {
+    if pch {
+        Some(true)
+    } else if no_pch {
+        Some(false)
+    } else {
+        None
     }
 }
 
