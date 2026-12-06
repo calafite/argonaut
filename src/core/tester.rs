@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+/// Executes compiled solutions against sample and custom test suites.
 pub struct Tester;
 
 impl Tester {
@@ -23,6 +24,7 @@ impl Tester {
         Runner::run(&binary, use_file)
     }
 
+    /// Saves sample test cases for `problem_name`, removing any pre-existing `in_*.txt` and `out_*.txt` files first.
     pub fn save_tests(problem_name: &str, tests: &[TestCase]) -> Result<()> {
         let layout = ProjectLayout::new(problem_name);
         let test_directory = layout.tests_dir(problem_name);
@@ -35,6 +37,8 @@ impl Tester {
         };
         fs::create_dir_all(&test_directory).with_context(closure)?;
 
+        Self::clear_test_files(&test_directory)?;
+
         for (index, test) in tests.iter().enumerate() {
             let input = test_directory.join(format!("in_{}.txt", index + 1));
             let output = test_directory.join(format!("out_{}.txt", index + 1));
@@ -44,6 +48,40 @@ impl Tester {
 
             let closure = || format!("Failed to write output payload: {}", output.display());
             fs::write(&output, &test.output).with_context(closure)?;
+        }
+
+        Ok(())
+    }
+
+    /// Removes pre-existing `in_*.txt` and `out_*.txt` files from `test_directory`.
+    fn clear_test_files(test_directory: &Path) -> Result<()> {
+        let entries = fs::read_dir(test_directory).with_context(|| {
+            format!(
+                "Failed to read test directory: {}",
+                test_directory.display()
+            )
+        })?;
+
+        for entry in entries {
+            let entry = entry.with_context(|| {
+                format!(
+                    "Failed to inspect entry in test directory: {}",
+                    test_directory.display()
+                )
+            })?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let is_test_file = (name_str.starts_with("in_") || name_str.starts_with("out_"))
+                && name_str.ends_with(".txt");
+            if is_test_file {
+                fs::remove_file(&path).with_context(|| {
+                    format!("Failed to remove stale test file: {}", path.display())
+                })?;
+            }
         }
 
         Ok(())

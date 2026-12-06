@@ -232,15 +232,21 @@ impl TestArgs {
     }
 }
 
+/// Arguments for the `argo new` subcommand.
 #[derive(Args)]
 pub struct NewArgs {
     /// Problem code or file name (e.g. 'A', '1899A', 'dp_knapsack')
     pub name: String,
+
+    /// Overwrite an existing `<name>.cpp` file if it already exists
+    #[arg(short, long)]
+    pub force: bool,
 }
 
 impl NewArgs {
+    /// Executes the `new` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
-        Scaffold::execute_new(&self.name, config)
+        Scaffold::execute_new(&self.name, self.force, config)
     }
 }
 
