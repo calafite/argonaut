@@ -233,6 +233,7 @@ fn config_round_trip_and_init_overwrite_guard() {
             compiler: "clang++".to_string(),
             std: 23,
             log_file: true,
+            pch: true,
         },
     };
 

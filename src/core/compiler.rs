@@ -1,3 +1,4 @@
+use crate::core::pch::PchManager;
 use crate::utils::paths::{PathUtilities, ProjectLayout};
 use crate::utils::ui::Ui;
 use anyhow::{Context, Result};
@@ -62,6 +63,8 @@ pub struct BuildArguments {
     pub std_version: u32,
     /// Whether compiler diagnostics should be captured to `.argo/<stem>.errors`.
     pub log_file: bool,
+    /// Whether `<bits/stdc++.h>` precompiled header caching is enabled.
+    pub pch: bool,
 }
 
 impl Default for BuildArguments {
@@ -82,6 +85,7 @@ impl BuildArguments {
             debug: false,
             std_version: 20,
             log_file: false,
+            pch: false,
         }
     }
 
@@ -126,11 +130,17 @@ impl BuildArguments {
         self.mode = mode.into();
         self
     }
+
+    /// Enables or disables `<bits/stdc++.h>` precompiled header caching.
+    pub fn pch(mut self, enabled: bool) -> Self {
+        self.pch = enabled;
+        self
+    }
 }
 
 impl Compiler {
     /// Default warning and local macro flags applied to C++ builds.
-    const WARNING_FLAGS: [&str; 4] = ["-Wall", "-Wextra", "-Wshadow", "-DLOCAL"];
+    pub(crate) const WARNING_FLAGS: [&str; 4] = ["-Wall", "-Wextra", "-Wshadow", "-DLOCAL"];
     /// Sanitizer flags enabled for debug C++ builds when supported.
     const SANITIZER_FLAGS: [&str; 2] = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"];
     /// Compiler arguments used to probe whether ASan/UBSan are supported.
@@ -159,8 +169,28 @@ impl Compiler {
         mode_override: Option<&str>,
         config: &crate::config::settings::Configuration,
     ) -> Result<()> {
+        Self::execute_build_with_pch(
+            file,
+            cli_includes,
+            std_override,
+            mode_override,
+            None,
+            config,
+        )
+    }
+
+    /// Compiles `file` in release mode using `config` and optional CLI overrides including PCH.
+    pub fn execute_build_with_pch(
+        file: &Path,
+        cli_includes: &[String],
+        std_override: Option<u32>,
+        mode_override: Option<&str>,
+        pch_override: Option<bool>,
+        config: &crate::config::settings::Configuration,
+    ) -> Result<()> {
         let std_version = std_override.unwrap_or(config.build.std);
         let directories = PathUtilities::get_include_dirs(cli_includes, config, file);
+        let pch_enabled = pch_override.unwrap_or(config.build.pch);
 
         Self::print_metadata("Release Build", file, &config.build.compiler, std_version);
 
@@ -173,7 +203,8 @@ impl Compiler {
             .cmd(config.build.compiler.clone())
             .std(std_version)
             .log(config.build.log_file)
-            .mode(mode);
+            .mode(mode)
+            .pch(pch_enabled);
 
         Self::build(args).map(|_| ())
     }
@@ -185,8 +216,20 @@ impl Compiler {
         std_override: Option<u32>,
         config: &crate::config::settings::Configuration,
     ) -> Result<()> {
+        Self::execute_debug_with_pch(file, cli_includes, std_override, None, config)
+    }
+
+    /// Compiles `file` in debug mode with sanitizers and optional PCH override.
+    pub fn execute_debug_with_pch(
+        file: &Path,
+        cli_includes: &[String],
+        std_override: Option<u32>,
+        pch_override: Option<bool>,
+        config: &crate::config::settings::Configuration,
+    ) -> Result<()> {
         let std_version = std_override.unwrap_or(config.build.std);
         let directories = PathUtilities::get_include_dirs(cli_includes, config, file);
+        let pch_enabled = pch_override.unwrap_or(config.build.pch);
         static EMPTY: &str = "";
 
         Self::print_metadata("Debug Build", file, &config.build.compiler, std_version);
@@ -198,7 +241,8 @@ impl Compiler {
             .cmd(config.build.compiler.clone())
             .std(std_version)
             .log(config.build.log_file)
-            .mode(EMPTY);
+            .mode(EMPTY)
+            .pch(pch_enabled);
 
         Self::build(args).map(|_| ())
     }
@@ -293,7 +337,8 @@ impl Compiler {
                 .includes(&include_dirs)
                 .cmd(&config.build.compiler)
                 .std(config.build.std)
-                .log(config.build.log_file);
+                .log(config.build.log_file)
+                .pch(config.build.pch);
             return Self::build(args);
         }
 
@@ -478,24 +523,30 @@ impl Compiler {
         supported
     }
 
-    /// Constructs the base compiler `Command` with standard, warning, include, and mode flags.
+    /// Constructs the base compiler `Command` with standard, warning, PCH, include, and mode flags.
     fn create_base(args: &BuildArguments, color_diagnostics: bool) -> Result<Command> {
         let mut command = Self::compiler_command(&args.compiler_cmd)?;
         let is_assembly = Self::is_assembly(&args.file);
 
-        Self::common_flags(
+        Self::apply_build_flags(
             &mut command,
             args.std_version,
+            &args.mode,
+            args.debug,
+            &args.compiler_cmd,
             color_diagnostics,
             is_assembly,
         );
-        Self::include_dirs(&mut command, &args.include_dirs);
 
-        if args.debug {
-            Self::configure_debug(&mut command, &args.compiler_cmd, is_assembly);
-        } else {
-            Self::configure_release(&mut command, &args.mode);
+        if args.pch && !is_assembly && PchManager::uses_bits_stdc(&args.file) {
+            let sanitizers = args.debug && Self::has_sanitizers(&args.compiler_cmd);
+            if let Some(pch_flags) = PchManager::prepare(args, sanitizers, None) {
+                command.args(pch_flags);
+            }
         }
+
+        Self::include_dirs(&mut command, &args.include_dirs);
+        Self::print_mode_metadata(args.debug, &args.mode, &args.compiler_cmd, is_assembly);
 
         Ok(command)
     }
@@ -755,6 +806,25 @@ impl Compiler {
         Ok(command)
     }
 
+    /// Applies language standard, warning, diagnostic color, and optimization/sanitizer flags to `command`.
+    pub(crate) fn apply_build_flags(
+        command: &mut Command,
+        std_version: u32,
+        mode: &str,
+        debug: bool,
+        compiler_cmd: &str,
+        color_diagnostics: bool,
+        is_assembly: bool,
+    ) {
+        Self::common_flags(command, std_version, color_diagnostics, is_assembly);
+
+        if debug {
+            Self::apply_debug_flags(command, compiler_cmd, is_assembly);
+        } else {
+            Self::apply_release_flags(command, mode);
+        }
+    }
+
     /// Appends language standard, warning, and diagnostic color flags to `command`.
     fn common_flags(
         command: &mut Command,
@@ -780,36 +850,48 @@ impl Compiler {
     }
 
     /// Applies debug optimization flags and enables sanitizers for C++ targets when supported.
-    fn configure_debug(command: &mut Command, compiler_cmd: &str, is_assembly: bool) {
+    fn apply_debug_flags(command: &mut Command, compiler_cmd: &str, is_assembly: bool) {
         command.args(Self::DEBUG_FLAGS);
 
-        if is_assembly {
-            Ui::meta("sanitizers", "disabled (assembly)");
-        } else if Self::has_sanitizers(compiler_cmd) {
+        if !is_assembly && Self::has_sanitizers(compiler_cmd) {
             command.args(Self::SANITIZER_FLAGS);
-            Ui::meta("sanitizers", "address, undefined");
-        } else {
-            Ui::meta("sanitizers", "unavailable");
         }
     }
 
     /// Applies release optimization flags according to `mode` (`ofast`, `o3`, or default `-O2`).
-    fn configure_release(command: &mut Command, mode: &str) {
+    fn apply_release_flags(command: &mut Command, mode: &str) {
         match mode {
             "ofast" => {
                 for arg in Self::OPTIMISED_BREAKING {
                     command.arg(arg);
                 }
-                Ui::meta("mode", Self::OPTIMISED_BREAKING.join(" "));
             }
             "o3" => {
                 command.arg(Self::OPTIMISED_MAXIMUM);
-                Ui::meta("mode", Self::OPTIMISED_MAXIMUM);
             }
             _ => {
                 command.arg(Self::OPTIMISED_DEFAULT);
-                Ui::meta("mode", Self::OPTIMISED_DEFAULT);
             }
+        }
+    }
+
+    /// Prints build mode or sanitizer status metadata to the terminal UI.
+    fn print_mode_metadata(debug: bool, mode: &str, compiler_cmd: &str, is_assembly: bool) {
+        if debug {
+            if is_assembly {
+                Ui::meta("sanitizers", "disabled (assembly)");
+            } else if Self::has_sanitizers(compiler_cmd) {
+                Ui::meta("sanitizers", "address, undefined");
+            } else {
+                Ui::meta("sanitizers", "unavailable");
+            }
+            return;
+        }
+
+        match mode {
+            "ofast" => Ui::meta("mode", Self::OPTIMISED_BREAKING.join(" ")),
+            "o3" => Ui::meta("mode", Self::OPTIMISED_MAXIMUM),
+            _ => Ui::meta("mode", Self::OPTIMISED_DEFAULT),
         }
     }
 
@@ -825,7 +907,7 @@ impl Compiler {
     }
 
     /// Parses `compiler_cmd` into a `Command` pre-populated with any trailing base flags.
-    fn compiler_command(compiler_cmd: &str) -> Result<Command> {
+    pub(crate) fn compiler_command(compiler_cmd: &str) -> Result<Command> {
         let compiler = Self::compiler_binary(compiler_cmd)?;
         let mut command = Command::new(compiler);
         let args = compiler_cmd.split_whitespace().skip(1);
