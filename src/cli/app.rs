@@ -10,8 +10,10 @@ use crate::core::clean::Cleaner;
 use crate::core::compiler::Compiler;
 use crate::core::doctor::Doctor;
 use crate::core::formatter::Formatter;
+use crate::core::interact::{InteractConfig, Interactor};
 use crate::core::profiler::Profiler;
 use crate::core::scaffold::Scaffold;
+use crate::core::stress::{StressConfig, StressTester};
 use crate::core::tester::{TestOptions, Tester};
 use crate::parser::server::ProblemListener;
 
@@ -52,6 +54,8 @@ impl Cli {
                     Commands::Peek(args) => args.execute(&config),
                     Commands::Listen(args) => args.execute(&config),
                     Commands::Profile(args) => args.execute(&config),
+                    Commands::Stress(args) => args.execute(&config),
+                    Commands::Interact(args) => args.execute(&config),
                     Commands::Doctor(_)
                     | Commands::Clean(_)
                     | Commands::Config(_)
@@ -213,6 +217,27 @@ pub enum Commands {
     ///   argo case ls A
     ///   argo case rm 2 A
     Case(CaseArgs),
+
+    /// Stress-test a solution against a brute-force reference and generator
+    ///
+    /// Compiles `.cpp`/`.s`/`.asm` inputs if needed, runs randomized seeds concurrently
+    /// across worker threads, and optionally saves the lowest failing counterexample
+    /// into `.argo/tests/<solution>/`.
+    ///
+    /// EXAMPLES:
+    ///   argo stress sol.cpp brute.cpp gen.cpp
+    ///   argo stress sol.cpp brute.cpp gen.cpp --cases 500 -j 4 --time-limit 1000
+    Stress(StressArgs),
+
+    /// Run an interactive solution against an interactor judge over piped stdio
+    ///
+    /// Connects the sandboxed solution and interactor processes line-by-line, prints
+    /// a live transcript (`>` solution, `<` judge), and enforces wall-clock timeout.
+    ///
+    /// EXAMPLES:
+    ///   argo interact sol.cpp interactor.cpp
+    ///   argo interact sol.cpp interactor.cpp --time-limit 2000 --args 42
+    Interact(InteractArgs),
 }
 
 /// Arguments for the `argo build` subcommand.
@@ -606,6 +631,125 @@ pub enum CaseSubcommand {
         #[arg(value_hint = ValueHint::FilePath)]
         target: Option<String>,
     },
+}
+
+/// Arguments for the `argo stress` subcommand.
+#[derive(Args)]
+pub struct StressArgs {
+    /// Candidate solution source file or compiled executable
+    #[arg(value_hint = ValueHint::FilePath)]
+    pub solution: PathBuf,
+
+    /// Brute-force reference source file or compiled executable
+    #[arg(value_hint = ValueHint::FilePath)]
+    pub brute: PathBuf,
+
+    /// Test generator source file or compiled executable accepting a 1-based seed argument
+    #[arg(value_hint = ValueHint::FilePath)]
+    pub generator: PathBuf,
+
+    /// Number of generated stress cases to execute
+    #[arg(long, default_value_t = 100)]
+    pub cases: usize,
+
+    /// Number of concurrent worker threads (defaults to host CPU parallelism)
+    #[arg(short = 'j', long)]
+    pub jobs: Option<usize>,
+
+    /// Per-case wall-clock time limit in milliseconds for the candidate solution
+    #[arg(long)]
+    pub time_limit: Option<u64>,
+
+    /// Memory limit in megabytes enforced on the candidate solution
+    #[arg(long)]
+    pub memory_limit: Option<usize>,
+
+    /// Absolute/relative tolerance for floating-point output comparison
+    #[arg(long)]
+    pub eps: Option<f64>,
+
+    /// Ignore ASCII case differences when comparing output tokens
+    #[arg(long)]
+    pub ignore_case: bool,
+
+    /// Custom checker (`.cpp` source or compiled executable) receiving `<in> <actual> <expected>`
+    #[arg(long, value_hint = ValueHint::FilePath)]
+    pub checker: Option<PathBuf>,
+
+    /// Do not save a failing counterexample into `.argo/tests/<solution>/`
+    #[arg(long)]
+    pub no_save: bool,
+}
+
+impl StressArgs {
+    /// Executes the `stress` subcommand using `config` and parsed stress options.
+    pub fn execute(self, config: &Configuration) -> Result<()> {
+        let jobs = self.jobs.unwrap_or_else(default_worker_count);
+        let stress_config = StressConfig {
+            solution: self.solution,
+            brute: self.brute,
+            generator: self.generator,
+            checker: self.checker,
+            cases: self.cases,
+            jobs,
+            time_limit_ms: self.time_limit,
+            memory_limit_mb: self.memory_limit,
+            eps: self.eps,
+            ignore_case: self.ignore_case,
+            save: !self.no_save,
+        };
+        StressTester::execute_stress(stress_config, config)
+    }
+}
+
+/// Arguments for the `argo interact` subcommand.
+#[derive(Args)]
+pub struct InteractArgs {
+    /// Candidate solution source file or compiled executable
+    #[arg(value_hint = ValueHint::FilePath)]
+    pub solution: PathBuf,
+
+    /// Interactor judge source file or compiled executable
+    #[arg(value_hint = ValueHint::FilePath)]
+    pub interactor: PathBuf,
+
+    /// Wall-clock timeout in milliseconds before terminating both processes
+    #[arg(long, default_value_t = 5000)]
+    pub time_limit: u64,
+
+    /// Memory limit in megabytes enforced on the candidate solution
+    #[arg(long)]
+    pub memory_limit: Option<usize>,
+
+    /// Suppress live `>` / `<` transcript output during interaction
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
+
+    /// Argument forwarded to the interactor executable (repeatable)
+    #[arg(long = "args", allow_hyphen_values = true)]
+    pub args: Vec<String>,
+}
+
+impl InteractArgs {
+    /// Executes the `interact` subcommand using `config` and parsed interaction options.
+    pub fn execute(self, config: &Configuration) -> Result<()> {
+        let interact_config = InteractConfig {
+            solution: self.solution,
+            interactor: self.interactor,
+            time_limit_ms: self.time_limit,
+            memory_limit_mb: self.memory_limit,
+            quiet: self.quiet,
+            interactor_args: self.args,
+        };
+        Interactor::execute_interact(interact_config, config)
+    }
+}
+
+/// Returns the host CPU parallelism count, falling back to `1` if unavailable.
+fn default_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
 }
 
 /// Returns Clap ANSI styling configuration for CLI help and diagnostics.

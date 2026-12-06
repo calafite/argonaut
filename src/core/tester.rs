@@ -513,7 +513,10 @@ impl Tester {
     }
 
     /// Returns `true` when peak RSS exceeds `memory_limit_mb` or an aborted run threw `std::bad_alloc`.
-    fn is_memory_limit_exceeded(result: &ExecutionResult, memory_limit_mb: Option<usize>) -> bool {
+    pub(crate) fn is_memory_limit_exceeded(
+        result: &ExecutionResult,
+        memory_limit_mb: Option<usize>,
+    ) -> bool {
         let limit_mb = match memory_limit_mb {
             Some(mb) => mb,
             None => return false,

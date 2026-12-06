@@ -272,6 +272,40 @@ impl Compiler {
             .is_some_and(|ext| ext == "s" || ext == "asm")
     }
 
+    /// Returns `true` when `file` has a `.cpp`, `.s`, or `.asm` extension.
+    pub fn is_compilable_source(file: &Path) -> bool {
+        let is_cpp = file
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cpp"));
+        is_cpp || Self::is_assembly(file)
+    }
+
+    /// Compiles `.cpp`, `.s`, or `.asm` source files via [`Self::build`] or verifies an existing binary.
+    pub(crate) fn prepare_executable(
+        path: &Path,
+        config: &crate::config::settings::Configuration,
+    ) -> Result<PathBuf> {
+        if Self::is_compilable_source(path) {
+            let include_dirs = PathUtilities::get_include_dirs(&[], config, path);
+            let args = BuildArguments::new()
+                .file(path)
+                .includes(&include_dirs)
+                .cmd(&config.build.compiler)
+                .std(config.build.std)
+                .log(config.build.log_file);
+            return Self::build(args);
+        }
+
+        if !path.is_file() {
+            anyhow::bail!(
+                "Executable does not exist or is not a file: {}",
+                path.display()
+            );
+        }
+        Ok(path.to_path_buf())
+    }
+
     /// Queries `<compiler_cmd> -dumpmachine` and extracts the leading architecture component.
     pub fn target_architecture(compiler_cmd: &str) -> Result<String> {
         let mut command = Self::compiler_command(compiler_cmd)?;
