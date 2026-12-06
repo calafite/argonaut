@@ -5,24 +5,86 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Scaffolds C++ problem workspaces and solution source files.
 pub struct Scaffold;
 
 impl Scaffold {
     const EMPTY: &str = "";
 
-    pub fn execute_new(name: &str, config: &Configuration) -> Result<()> {
-        Ui::section("Project Scaffold");
-        Self::create(name, config)
+    /// Validates that a problem or workspace name is safe for directory and file creation.
+    pub fn validate_name(name: &str) -> Result<()> {
+        if name.trim().is_empty() {
+            anyhow::bail!("Problem name cannot be empty or whitespace-only.");
+        }
+        if name == "." || name == ".." {
+            anyhow::bail!(
+                "Invalid problem name '{}': relative path segments are not allowed.",
+                name
+            );
+        }
+        if name.contains('/') || name.contains('\\') {
+            anyhow::bail!(
+                "Invalid problem name '{}': path separators ('/' or '\\') are not allowed.",
+                name
+            );
+        }
+        if name.starts_with('-') {
+            anyhow::bail!(
+                "Invalid problem name '{}': leading '-' is not allowed.",
+                name
+            );
+        }
+        if name.chars().any(|ch| ch.is_control()) {
+            anyhow::bail!("Invalid problem name: control characters are not allowed.");
+        }
+        if !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        {
+            anyhow::bail!(
+                "Invalid problem name '{}': only ASCII alphanumeric characters, '_', and '-' are allowed.",
+                name
+            );
+        }
+        Ok(())
     }
 
-    pub fn create(name: &str, config: &Configuration) -> Result<()> {
+    /// Prints the scaffold section header and creates a new solution workspace.
+    pub fn execute_new(name: &str, force: bool, config: &Configuration) -> Result<()> {
+        Ui::section("Project Scaffold");
+        Self::create(name, force, config)
+    }
+
+    /// Validates `name`, creates its directory, and writes `<name>.cpp` if absent or forced.
+    pub fn create(name: &str, force: bool, config: &Configuration) -> Result<()> {
+        Self::validate_name(name)?;
         let target = Self::prepare_target(name)?;
+        if target.exists() && !force {
+            anyhow::bail!(
+                "Target file '{}' already exists. Pass --force to overwrite it.",
+                target.display()
+            );
+        }
         let template = Self::get_template(config);
         Self::build_write(&target, Self::EMPTY, template)
     }
 
-    pub fn from_parsed(name: &str, payload: &ProblemPayload, config: &Configuration) -> Result<()> {
+    /// Scaffolds a parsed problem workspace and returns `true` if a new `.cpp` file was written.
+    pub fn from_parsed(
+        name: &str,
+        payload: &ProblemPayload,
+        config: &Configuration,
+    ) -> Result<bool> {
+        Self::validate_name(name)?;
         let target = Self::prepare_target(name)?;
+        if target.exists() {
+            Ui::warn(format!(
+                "Existing source file preserved at {} (not overwritten)",
+                target.display()
+            ));
+            return Ok(false);
+        }
+
         let template = Self::get_template(config);
 
         let header = format!(
@@ -30,9 +92,11 @@ impl Scaffold {
             payload.name, payload.group, payload.url, payload.time_limit, payload.memory_limit
         );
 
-        Self::build_write(&target, &header, template)
+        Self::build_write(&target, &header, template)?;
+        Ok(true)
     }
 
+    /// Creates the `<cwd>/<name>` workspace directory and returns `<cwd>/<name>/<name>.cpp`.
     fn prepare_target(name: &str) -> Result<PathBuf> {
         let current = std::env::current_dir().context("Failed to determine current directory")?;
         let directory = current.join(name);
@@ -46,6 +110,7 @@ impl Scaffold {
         Ok(result)
     }
 
+    /// Combines `header` with the optional template file and writes the resulting source to `target`.
     fn build_write(target: &Path, header: &str, template: Option<PathBuf>) -> Result<()> {
         let mut content = header.to_string();
         let mut used_template = false;
@@ -81,6 +146,7 @@ impl Scaffold {
         Ok(())
     }
 
+    /// Resolves and expands the configured template path, if any.
     fn get_template(config: &Configuration) -> Option<PathBuf> {
         config
             .scaffold
