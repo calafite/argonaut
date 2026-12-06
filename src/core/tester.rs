@@ -178,9 +178,20 @@ impl Tester {
         Compiler::build(args)
     }
 
-    /// Saves sample test cases for `problem_name`, removing any pre-existing `in_*.txt` and `out_*.txt` files first.
+    /// Saves sample test cases for `problem_name` relative to `.`, removing any pre-existing
+    /// `in_*.txt` and `out_*.txt` files first.
     pub fn save_tests(problem_name: &str, tests: &[TestCase]) -> Result<()> {
-        let layout = ProjectLayout::new(problem_name);
+        Self::save_tests_in_dir(Path::new("."), problem_name, tests)
+    }
+
+    /// Saves sample test cases for `problem_name` into `<base_dir>/<problem_name>/.argo/tests/<problem_name>/`,
+    /// removing any pre-existing `in_*.txt` and `out_*.txt` files first.
+    pub fn save_tests_in_dir(
+        base_dir: &Path,
+        problem_name: &str,
+        tests: &[TestCase],
+    ) -> Result<()> {
+        let layout = ProjectLayout::new(base_dir.join(problem_name));
         let test_directory = layout.tests_dir(problem_name);
 
         let closure = || {

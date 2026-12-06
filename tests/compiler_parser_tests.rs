@@ -448,6 +448,7 @@ fn scaffold_validates_names_respects_force_and_preserves_existing_parsed() {
             input: "1\n".to_string(),
             output: "1\n".to_string(),
         }],
+        batch: None,
     };
     let created = Scaffold::from_parsed("sample_prob", &payload, &config)
         .expect("from_parsed should succeed on existing file");

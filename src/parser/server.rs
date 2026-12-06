@@ -1,14 +1,29 @@
 use super::payload::ProblemPayload;
 use crate::config::settings::Configuration;
 use crate::core::scaffold::Scaffold;
+use crate::core::tester::Tester;
 use crate::utils::ui::Ui;
 use anyhow::{Context, Result};
 use colored::Colorize;
+use std::collections::HashMap;
 use std::io::Read;
 use tiny_http::{Method, Response, Server};
 
 /// Maximum accepted HTTP request body size in bytes (10 MiB).
 const MAX_PAYLOAD_SIZE: usize = 10 * 1024 * 1024;
+
+/// Configuration options controlling Competitive Companion HTTP listener behavior.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ListenOptions {
+    /// TCP port bound on `127.0.0.1` for incoming requests.
+    pub port: u16,
+    /// Force short URL-derived problem names regardless of configuration.
+    pub short_override: bool,
+    /// Nest batched problems inside a sanitized contest group subdirectory.
+    pub group_batch: bool,
+    /// Stop the HTTP server cleanly after an active batch finishes.
+    pub exit_after_batch: bool,
+}
 
 /// Categorized errors produced while reading, parsing, or scaffolding an incoming request.
 enum RequestError {
@@ -24,37 +39,80 @@ pub struct ProblemListener;
 impl ProblemListener {
     /// Prints the listener banner and starts the Competitive Companion HTTP server.
     pub fn execute_listen(port: u16, short_override: bool, config: &Configuration) -> Result<()> {
+        let options = ListenOptions {
+            port,
+            short_override,
+            ..ListenOptions::default()
+        };
+        Self::execute_listen_with_options(options, config)
+    }
+
+    /// Prints the listener banner and starts the Competitive Companion HTTP server with `options`.
+    pub fn execute_listen_with_options(
+        options: ListenOptions,
+        config: &Configuration,
+    ) -> Result<()> {
         Ui::section("Problem Parser Server");
-        let use_short = short_override || config.scaffold.short_name;
-        Self::start(port, use_short, config)
+        Self::start_with_options(options, config)
     }
 
     /// Binds to `127.0.0.1:<port>` and processes incoming problem payloads in a loop.
     pub fn start(port: u16, use_short: bool, config: &Configuration) -> Result<()> {
-        let server = Server::http(format!("127.0.0.1:{}", port)).map_err(|e| {
-            anyhow::anyhow!("Failed to start HTTP listener on port {}: {}", port, e)
+        let options = ListenOptions {
+            port,
+            short_override: use_short,
+            ..ListenOptions::default()
+        };
+        Self::start_inner(options, use_short, config)
+    }
+
+    /// Binds to `127.0.0.1:<options.port>` and processes incoming payloads honoring `options`.
+    pub fn start_with_options(options: ListenOptions, config: &Configuration) -> Result<()> {
+        let use_short = options.short_override || config.scaffold.short_name;
+        Self::start_inner(options, use_short, config)
+    }
+
+    /// Runs the HTTP accept loop with resolved `use_short`, batch grouping, and auto-exit rules.
+    fn start_inner(options: ListenOptions, use_short: bool, config: &Configuration) -> Result<()> {
+        let server = Server::http(format!("127.0.0.1:{}", options.port)).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to start HTTP listener on port {}: {}",
+                options.port,
+                e
+            )
         })?;
 
         Ui::info(format!(
             "Listening for Competitive Companion on port {}...",
-            port
+            options.port
         ));
         Ui::info("Click the green plus icon in your browser to send a problem.");
 
+        let mut batch_counts: HashMap<String, usize> = HashMap::new();
         for request in server.incoming_requests() {
-            if let Err(e) = Self::handle_request(request, use_short, config) {
-                Ui::warn(format!("Parser request error: {:#}", e));
+            match Self::handle_request(request, use_short, options, &mut batch_counts, config) {
+                Ok(true) => {
+                    Ui::ok("Batch complete; stopping listener");
+                    break;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    Ui::warn(format!("Parser request error: {:#}", e));
+                }
             }
         }
         Ok(())
     }
 
-    /// Validates an HTTP request, dispatches payload processing, and writes the HTTP response.
+    /// Validates an HTTP request, dispatches payload processing, writes the HTTP response, and
+    /// returns `Ok(true)` when `options.exit_after_batch` triggers listener shutdown.
     fn handle_request(
         mut request: tiny_http::Request,
         use_short: bool,
+        options: ListenOptions,
+        batch_counts: &mut HashMap<String, usize>,
         config: &Configuration,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if request.method() != &Method::Post {
             let method_str = format!("{:?}", request.method());
 
@@ -75,11 +133,11 @@ impl ProblemListener {
             );
         }
 
-        match Self::parse_and_process(&mut request, use_short, config) {
-            Ok(()) => {
+        match Self::parse_and_process(&mut request, use_short, options, batch_counts, config) {
+            Ok(should_exit) => {
                 let response = Response::from_string("OK").with_status_code(200);
                 let _ = request.respond(response);
-                Ok(())
+                Ok(should_exit)
             }
             Err(RequestError::PayloadTooLarge(size)) => {
                 let response = Response::from_string("Payload Too Large").with_status_code(413);
@@ -100,8 +158,10 @@ impl ProblemListener {
     fn parse_and_process(
         request: &mut tiny_http::Request,
         use_short: bool,
+        options: ListenOptions,
+        batch_counts: &mut HashMap<String, usize>,
         config: &Configuration,
-    ) -> std::result::Result<(), RequestError> {
+    ) -> std::result::Result<bool, RequestError> {
         let mut body = Vec::new();
         request
             .as_reader()
@@ -118,15 +178,19 @@ impl ProblemListener {
             .context("Failed to deserialize JSON body into ProblemPayload")
             .map_err(RequestError::BadRequest)?;
 
-        Self::process_problem(payload, use_short, config).map_err(RequestError::BadRequest)
+        Self::process_problem(payload, use_short, options, batch_counts, config)
+            .map_err(RequestError::BadRequest)
     }
 
-    /// Resolves the problem workspace name, scaffolds the source file, and saves sample tests.
+    /// Resolves the problem workspace name and target directory, scaffolds the source file,
+    /// saves sample tests, updates `batch_counts`, and reports whether the batch completed.
     fn process_problem(
         payload: ProblemPayload,
         use_short: bool,
+        options: ListenOptions,
+        batch_counts: &mut HashMap<String, usize>,
         config: &Configuration,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (target_name, should_lowercase) = if use_short {
             match Self::generate_short_name(&payload.url) {
                 Some(short) => (short, false),
@@ -137,8 +201,16 @@ impl ProblemListener {
         };
 
         let sanitized_name = Self::sanitize_name(&target_name, should_lowercase);
+        let next_batch_count = payload
+            .batch
+            .as_ref()
+            .map(|batch| batch_counts.get(&batch.id).copied().unwrap_or(0) + 1);
 
         Ui::section("Problem Received");
+        if let Some(ref batch) = payload.batch {
+            let count = next_batch_count.unwrap_or(1);
+            Ui::meta("batch", format!("[{}/{}]", count, batch.size));
+        }
         if target_name != payload.name {
             Ui::meta("name", format!("{} ({})", target_name, payload.name));
         } else {
@@ -150,9 +222,19 @@ impl ProblemListener {
             format!("{} ms / {} MB", payload.time_limit, payload.memory_limit),
         );
 
-        let _created = Scaffold::from_parsed(&sanitized_name, &payload, config)?;
+        let cwd = std::env::current_dir().context("Failed to determine current directory")?;
+        let base_dir = match (&payload.batch, options.group_batch) {
+            (Some(_), true) if !payload.group.trim().is_empty() => {
+                let group_slug = Self::sanitize_name(&payload.group, true);
+                Scaffold::validate_name(&group_slug)?;
+                cwd.join(group_slug)
+            }
+            _ => cwd,
+        };
 
-        crate::core::tester::Tester::save_tests(&sanitized_name, &payload.tests)?;
+        let _created = Scaffold::from_parsed_in_dir(&base_dir, &sanitized_name, &payload, config)?;
+
+        Tester::save_tests_in_dir(&base_dir, &sanitized_name, &payload.tests)?;
 
         Ui::ok(format!("Saved {} test cases", payload.tests.len()));
         println!(
@@ -161,7 +243,16 @@ impl ProblemListener {
             format!("argo test {}", sanitized_name).cyan().bold()
         );
 
-        Ok(())
+        let batch_complete = match payload.batch {
+            Some(batch) => {
+                let count = next_batch_count.unwrap_or(1);
+                batch_counts.insert(batch.id, count);
+                options.exit_after_batch && batch.size > 0 && count >= batch.size
+            }
+            None => false,
+        };
+
+        Ok(batch_complete)
     }
 
     /// Converts an arbitrary problem title into a safe workspace identifier.
@@ -196,9 +287,10 @@ impl ProblemListener {
 
     /// Extracts a compact contest/problem code from supported online judge URLs.
     pub fn generate_short_name(url: &str) -> Option<String> {
-        let url_lower = url.to_lowercase();
+        let url_without_query = url.split(['?', '#']).next().unwrap_or(url);
+        let url_lower = url_without_query.to_lowercase();
 
-        let split_url = url.split('/');
+        let split_url = url_without_query.split('/');
         let filtered_parts = split_url.filter(|s| !s.is_empty());
         let parts: Vec<&str> = filtered_parts.collect();
 
@@ -227,16 +319,27 @@ impl ProblemListener {
             }
         }
 
-        let simple_domains = [
-            ("atcoder.jp", "tasks"),
-            ("cses.fi", "task"),
-            ("kattis.com", "problems"),
+        let domain_rules = [
+            ("atcoder.jp", "tasks", false),
+            ("cses.fi", "task", false),
+            ("kattis.com", "problems", false),
+            ("codechef.com", "problems", true),
+            ("spoj.com", "problems", true),
+            ("luogu.com.cn", "problem", true),
+            ("qoj.ac", "problem", false),
+            ("dmoj.ca", "problem", false),
         ];
 
-        for (domain, keyword) in simple_domains {
+        for (domain, keyword, uppercase) in domain_rules {
             if url_lower.contains(domain) {
                 let target_part = get_after(keyword, 1);
-                return target_part.map(|s| s.to_lowercase());
+                return target_part.map(|s| {
+                    if uppercase {
+                        s.to_uppercase()
+                    } else {
+                        s.to_lowercase()
+                    }
+                });
             }
         }
 
