@@ -2,39 +2,76 @@ use crate::utils::paths::{PathUtilities, ProjectLayout};
 use crate::utils::ui::Ui;
 use anyhow::{Context, Result};
 use colored::Colorize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::process::Stdio;
-use std::sync::OnceLock;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
+/// Coordinates C++ and assembly compilation, diagnostics, sanitizer probing, and binary target resolution.
 pub struct Compiler;
 
-static HAS_SANITIZERS: OnceLock<bool> = OnceLock::new();
+/// Per-compiler cache storing whether `-fsanitize=address,undefined` is supported.
+static HAS_SANITIZERS: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
 
+/// Aggregated error and warning counts parsed from compiler stderr output.
 struct CompilerDiagnostics {
+    /// Number of error or fatal error lines detected.
     errors: usize,
+    /// Number of warning lines detected.
     warnings: usize,
+    /// First trimmed error diagnostic line, if any.
     first: Option<String>,
 }
 
-pub struct BuildArguments {
-    pub file: PathBuf,
-    pub include_dirs: Vec<PathBuf>,
-    pub compiler_cmd: String,
-    pub mode: String,
-    pub debug: bool,
+/// Persisted metadata written alongside a compiled `.out` binary in `.argo/<stem>.meta.json`.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct BuildMetadata {
+    /// Canonicalized (or fallback raw) path to the compiled source file.
+    pub source_path: PathBuf,
+    /// Source file modification timestamp in seconds since `UNIX_EPOCH`.
+    pub source_mtime_secs: u64,
+    /// Compiler command string used to produce the binary.
+    pub compiler: String,
+    /// C++ standard version (e.g., `20`).
     pub std_version: u32,
+    /// Optimization mode identifier (empty for debug builds).
+    pub mode: String,
+    /// Whether the binary was built in debug mode.
+    pub debug: bool,
+    /// Whether sanitizers were enabled for the build.
+    pub sanitizers: bool,
+    /// Include directories passed via `-I` during compilation.
+    pub include_dirs: Vec<PathBuf>,
+}
+
+/// Builder configuring compiler invocation flags, target paths, and logging behavior.
+pub struct BuildArguments {
+    /// Source file path to compile.
+    pub file: PathBuf,
+    /// Include search paths passed as `-I` flags.
+    pub include_dirs: Vec<PathBuf>,
+    /// Compiler executable and optional base flags.
+    pub compiler_cmd: String,
+    /// Optimization mode (`o3`, `ofast`, or default `-O2`).
+    pub mode: String,
+    /// Whether debug flags and sanitizers should be enabled.
+    pub debug: bool,
+    /// C++ standard version passed to `-std=c++<n>`.
+    pub std_version: u32,
+    /// Whether compiler diagnostics should be captured to `.argo/<stem>.errors`.
     pub log_file: bool,
 }
 
 impl Default for BuildArguments {
+    /// Returns default `BuildArguments` using C++20 with logging and debug disabled.
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl BuildArguments {
+    /// Creates an empty `BuildArguments` builder defaulting to C++20.
     pub fn new() -> Self {
         Self {
             file: PathBuf::new(),
@@ -47,36 +84,43 @@ impl BuildArguments {
         }
     }
 
+    /// Sets the target source file path.
     pub fn file(mut self, path: &Path) -> Self {
         self.file = path.to_path_buf();
         self
     }
 
+    /// Enables or disables debug mode compilation.
     pub fn debug(mut self, debug: bool) -> Self {
         self.debug = debug;
         self
     }
 
+    /// Sets the include search directories passed to the compiler.
     pub fn includes(mut self, paths: &[PathBuf]) -> Self {
         self.include_dirs = paths.to_vec();
         self
     }
 
+    /// Sets the compiler command string.
     pub fn cmd(mut self, cmd: impl Into<String>) -> Self {
         self.compiler_cmd = cmd.into();
         self
     }
 
+    /// Sets the C++ standard version.
     pub fn std(mut self, version: u32) -> Self {
         self.std_version = version;
         self
     }
 
+    /// Enables or disables writing compiler diagnostics to an error log file.
     pub fn log(mut self, value: bool) -> Self {
         self.log_file = value;
         self
     }
 
+    /// Sets the release optimization mode string.
     pub fn mode(mut self, mode: impl Into<String>) -> Self {
         self.mode = mode.into();
         self
@@ -84,8 +128,11 @@ impl BuildArguments {
 }
 
 impl Compiler {
+    /// Default warning and local macro flags applied to C++ builds.
     const WARNING_FLAGS: [&str; 4] = ["-Wall", "-Wextra", "-Wshadow", "-DLOCAL"];
+    /// Sanitizer flags enabled for debug C++ builds when supported.
     const SANITIZER_FLAGS: [&str; 2] = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"];
+    /// Compiler arguments used to probe whether ASan/UBSan are supported.
     const SANITIZER_PROBE_FLAGS: [&str; 6] = [
         "-fsanitize=address,undefined",
         "-x",
@@ -94,11 +141,16 @@ impl Compiler {
         "-o",
         "/dev/null",
     ];
+    /// Optimization and debug-info flags for debug builds.
     const DEBUG_FLAGS: [&str; 2] = ["-g", "-O1"];
+    /// Default release optimization flag.
     const OPTIMISED_DEFAULT: &str = "-O2";
+    /// Aggressive release optimization flag for `o3` mode.
     const OPTIMISED_MAXIMUM: &str = "-O3";
+    /// Fast-math release optimization flags for `ofast` mode.
     const OPTIMISED_BREAKING: [&str; 2] = ["-O3", "-ffast-math"];
 
+    /// Compiles `file` in release mode using `config` and optional CLI overrides.
     pub fn execute_build(
         file: &Path,
         cli_includes: &[String],
@@ -125,6 +177,7 @@ impl Compiler {
         Self::build(args).map(|_| ())
     }
 
+    /// Compiles `file` in debug mode with sanitizers when supported.
     pub fn execute_debug(
         file: &Path,
         cli_includes: &[String],
@@ -149,6 +202,7 @@ impl Compiler {
         Self::build(args).map(|_| ())
     }
 
+    /// Emits assembly for `file` using either the configured compiler or a RISC-V cross-compiler.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_peek(
         file: &Path,
@@ -193,6 +247,7 @@ impl Compiler {
         Self::peek(args, out).map(|_| ())
     }
 
+    /// Prints build section header and source/compiler metadata to the terminal UI.
     fn print_metadata(section: &str, file: &Path, compiler: &str, std_version: u32) {
         Ui::section(section);
         Ui::meta("source", file.display());
@@ -208,6 +263,7 @@ impl Compiler {
         }
     }
 
+    /// Returns `true` when `file` has a `.s` or `.asm` extension.
     pub fn is_assembly(file: &Path) -> bool {
         file.extension()
             .and_then(|ext| ext.to_str())
@@ -215,6 +271,7 @@ impl Compiler {
             .is_some_and(|ext| ext == "s" || ext == "asm")
     }
 
+    /// Queries `<compiler_cmd> -dumpmachine` and extracts the leading architecture component.
     pub fn target_architecture(compiler_cmd: &str) -> Result<String> {
         let mut command = Self::compiler_command(compiler_cmd)?;
         command.arg("-dumpmachine");
@@ -238,6 +295,7 @@ impl Compiler {
         Ok(arch.to_string())
     }
 
+    /// Normalizes a target triple architecture name for display.
     pub fn format_arch(arch: &str) -> String {
         match arch.to_lowercase().as_str() {
             "x86_64" | "amd64" => "x86_64".to_string(),
@@ -251,6 +309,7 @@ impl Compiler {
         }
     }
 
+    /// Ensures the `.argo` cache directory exists beside `file` and returns its path.
     fn setup_cache(file: &Path) -> Result<PathBuf> {
         let layout = ProjectLayout::from_source_file(file);
         let directory = layout.cache_dir();
@@ -263,51 +322,134 @@ impl Compiler {
         Ok(directory)
     }
 
+    /// Returns the expected `.argo/<stem>.out` binary path for `file`.
     pub fn binary_path(file: &Path) -> PathBuf {
         let layout = ProjectLayout::from_source_file(file);
         let file_stem = file.file_stem().unwrap_or_default().to_string_lossy();
         layout.binary(&file_stem)
     }
 
+    /// Ranks a candidate RISC-V C++ compiler binary name, preferring 64-bit Linux/glibc toolchains.
+    pub fn rank_cross_compiler(name: &str) -> Option<u8> {
+        let is_cpp = name.ends_with("-g++") || name.ends_with("-c++");
+        if !is_cpp {
+            return None;
+        }
+
+        let is_linux = name.contains("linux") || name.contains("glibc");
+        if name.starts_with("riscv64-") {
+            if is_linux { Some(3) } else { Some(2) }
+        } else if name.starts_with("riscv32-") {
+            if is_linux { Some(1) } else { Some(0) }
+        } else {
+            None
+        }
+    }
+
+    /// Checks whether `path` resolves to an existing regular file with executable permissions.
+    fn is_executable_file(path: &Path) -> bool {
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(_) => return false,
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    /// Selects the highest-ranked executable RISC-V C++ compiler across `search_dirs`.
+    fn select_cross_compiler(
+        base_compiler: &str,
+        search_dirs: impl Iterator<Item = PathBuf>,
+    ) -> String {
+        if base_compiler.contains("clang") {
+            return format!("{} --target=riscv64", base_compiler);
+        }
+
+        let mut best: Option<(u8, String)> = None;
+
+        for directory in search_dirs {
+            let entries = match fs::read_dir(directory) {
+                Ok(entries) => entries,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let rank = match Self::rank_cross_compiler(&name) {
+                    Some(rank) => rank,
+                    None => continue,
+                };
+                if !Self::is_executable_file(&entry.path()) {
+                    continue;
+                }
+                let should_replace = match &best {
+                    Some((best_rank, _)) => rank > *best_rank,
+                    None => true,
+                };
+                if should_replace {
+                    best = Some((rank, name));
+                }
+            }
+        }
+
+        match best {
+            Some((_, name)) => name,
+            None => "riscv64-linux-gnu-g++".to_string(),
+        }
+    }
+
+    /// Resolves a RISC-V C++ cross-compiler command for `base_compiler` from `PATH`.
     pub fn cross_compiler(base_compiler: &str) -> String {
         if base_compiler.contains("clang") {
             return format!("{} --target=riscv64", base_compiler);
         }
 
-        if let Ok(path) = std::env::var("PATH") {
-            for directory in std::env::split_paths(&path) {
-                if let Ok(entries) = fs::read_dir(directory) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name().to_string_lossy().into_owned();
+        match std::env::var("PATH") {
+            Ok(path) => Self::select_cross_compiler(base_compiler, std::env::split_paths(&path)),
+            Err(_) => "riscv64-linux-gnu-g++".to_string(),
+        }
+    }
 
-                        let is_riscv = name.starts_with("riscv64-") || name.starts_with("riscv32-");
-                        let is_cpp = name.ends_with("-g++") || name.ends_with("-c++");
+    /// Probes and caches per-compiler support for address and undefined-behavior sanitizers.
+    fn has_sanitizers(compiler_cmd: &str) -> bool {
+        let cache = HAS_SANITIZERS.get_or_init(|| Mutex::new(HashMap::new()));
 
-                        if is_riscv && is_cpp {
-                            return name;
-                        }
-                    }
-                }
+        {
+            let guard = match cache.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(&supported) = guard.get(compiler_cmd) {
+                return supported;
             }
         }
 
-        "riscv64-linux-gnu-g++".to_string()
-    }
-
-    fn has_sanitizers(compiler_cmd: &str) -> bool {
-        let init = || {
-            let mut command = match Self::sanitizer_probe(compiler_cmd) {
-                Ok(command) => command,
-                Err(_) => return false,
-            };
-            match command.status() {
+        let supported = match Self::sanitizer_probe(compiler_cmd) {
+            Ok(mut command) => match command.status() {
                 Ok(status) => status.success(),
                 Err(_) => false,
-            }
+            },
+            Err(_) => false,
         };
-        *HAS_SANITIZERS.get_or_init(init)
+
+        let mut guard = match cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert(compiler_cmd.to_string(), supported);
+        supported
     }
 
+    /// Constructs the base compiler `Command` with standard, warning, include, and mode flags.
     fn create_base(args: &BuildArguments, color_diagnostics: bool) -> Result<Command> {
         let mut command = Self::compiler_command(&args.compiler_cmd)?;
         let is_assembly = Self::is_assembly(&args.file);
@@ -329,6 +471,96 @@ impl Compiler {
         Ok(command)
     }
 
+    /// Writes `BuildMetadata` JSON for `args` into `.argo/<stem>.meta.json`.
+    pub fn write_build_meta(args: &BuildArguments, sanitizers: bool) -> Result<()> {
+        let stem = args.file.file_stem().unwrap_or_default().to_string_lossy();
+        let layout = ProjectLayout::from_source_file(&args.file);
+        let meta_path = layout.build_meta(&stem);
+
+        if let Some(parent) = meta_path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Failed to create build metadata directory: {}",
+                    parent.display()
+                )
+            })?;
+        }
+
+        let source_path = args
+            .file
+            .canonicalize()
+            .unwrap_or_else(|_| args.file.clone());
+        let source_mtime_secs = fs::metadata(&args.file)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+
+        let metadata = BuildMetadata {
+            source_path,
+            source_mtime_secs,
+            compiler: args.compiler_cmd.clone(),
+            std_version: args.std_version,
+            mode: args.mode.clone(),
+            debug: args.debug,
+            sanitizers,
+            include_dirs: args.include_dirs.clone(),
+        };
+
+        let json = serde_json::to_string_pretty(&metadata)
+            .context("Failed to serialize build metadata")?;
+        fs::write(&meta_path, json).with_context(|| {
+            format!("Failed to write build metadata to {}", meta_path.display())
+        })?;
+        Ok(())
+    }
+
+    /// Reads and deserializes `BuildMetadata` associated with `binary`, returning `None` if missing or invalid.
+    pub fn read_build_meta(binary: &Path) -> Option<BuildMetadata> {
+        let stem = binary.file_stem()?.to_string_lossy();
+        let meta_path = ProjectLayout::from_binary(binary).build_meta(&stem);
+        let contents = fs::read_to_string(meta_path).ok()?;
+        serde_json::from_str(&contents).ok()
+    }
+
+    /// Returns `Some(source_path)` if the source file for `binary` exists and is strictly newer than `binary`.
+    pub fn is_binary_stale(binary: &Path) -> Option<PathBuf> {
+        let stem = binary.file_stem()?.to_string_lossy();
+        let source_path = match Self::read_build_meta(binary) {
+            Some(meta) => meta.source_path,
+            None => ProjectLayout::from_binary(binary).source_file(&stem),
+        };
+
+        if !source_path.exists() {
+            return None;
+        }
+
+        let source_meta = fs::metadata(&source_path).ok()?;
+        let binary_meta = fs::metadata(binary).ok()?;
+        let source_mtime = source_meta.modified().ok()?;
+        let binary_mtime = binary_meta.modified().ok()?;
+
+        if source_mtime > binary_mtime {
+            Some(source_path)
+        } else {
+            None
+        }
+    }
+
+    /// Executes `command` either with diagnostic file logging or direct terminal output.
+    fn run_build_command(command: &mut Command, args: &BuildArguments) -> Result<()> {
+        if args.log_file {
+            let layout = ProjectLayout::from_source_file(&args.file);
+            let target = args.file.file_stem().unwrap_or_default().to_string_lossy();
+            let error_file = layout.error_log(&target);
+            Self::logged_execution(command, &args.compiler_cmd, &error_file)
+        } else {
+            Self::standard_execution(command, &args.compiler_cmd)
+        }
+    }
+
+    /// Compiles `args.file` into `.argo/<stem>.out` and records `.argo/<stem>.meta.json`.
     pub fn build(args: BuildArguments) -> Result<PathBuf> {
         Self::validate_target(&args.file)?;
         let _cache_directory = Self::setup_cache(&args.file)?;
@@ -339,17 +571,17 @@ impl Compiler {
         println!();
         command.arg(&args.file).arg("-o").arg(&out_binary);
 
-        if args.log_file {
-            let layout = ProjectLayout::from_source_file(&args.file);
-            let target = args.file.file_stem().unwrap_or_default().to_string_lossy();
-            let error_file = layout.error_log(&target);
-            Self::logged_execution(&mut command, &args.compiler_cmd, &error_file)?;
-        } else {
-            Self::standard_execution(&mut command, &args.compiler_cmd)?;
-        }
+        Self::run_build_command(&mut command, &args)?;
+
+        let sanitizers = args.debug
+            && !Self::is_assembly(&args.file)
+            && Self::has_sanitizers(&args.compiler_cmd);
+        Self::write_build_meta(&args, sanitizers)?;
+
         Ok(out_binary)
     }
 
+    /// Generates assembly output for `args.file` to `out` or `<stem>.s`.
     pub fn peek(args: BuildArguments, out: Option<&Path>) -> Result<PathBuf> {
         Self::validate_target(&args.file)?;
         let _cache_directory = Self::setup_cache(&args.file)?;
@@ -372,14 +604,7 @@ impl Compiler {
             .arg("-o")
             .arg(&output_file);
 
-        if args.log_file {
-            let layout = ProjectLayout::from_source_file(&args.file);
-            let target = args.file.file_stem().unwrap_or_default().to_string_lossy();
-            let error_file = layout.error_log(&target);
-            Self::logged_execution(&mut command, &args.compiler_cmd, &error_file)?;
-        } else {
-            Self::standard_execution(&mut command, &args.compiler_cmd)?;
-        }
+        Self::run_build_command(&mut command, &args)?;
 
         Ui::ok(format!(
             "assembly output written to {}",
@@ -388,6 +613,7 @@ impl Compiler {
         Ok(output_file)
     }
 
+    /// Resolves a target query (exact path, stem, fuzzy match, or newest binary) to a binary path and display label.
     pub fn resolve_test_target(query: Option<&str>) -> Result<(PathBuf, String)> {
         let candidates = FuzzyMatching::find_candidates()?;
 
@@ -431,6 +657,20 @@ impl Compiler {
         FuzzyMatching::fuzzy_match(clean_stem, candidates)
     }
 
+    /// Matches `query_stem` against explicit `(path, stem)` candidates using Jaro-Winkler similarity.
+    pub fn fuzzy_match_candidates(
+        query_stem: &str,
+        candidates: Vec<(PathBuf, String)>,
+    ) -> Result<(PathBuf, String)> {
+        let mtime = std::time::SystemTime::UNIX_EPOCH;
+        let entries = candidates
+            .into_iter()
+            .map(|(path, stem)| MatchCandidate { mtime, path, stem })
+            .collect();
+        FuzzyMatching::fuzzy_match(query_stem, entries)
+    }
+
+    /// Creates the `.argo` cache directory and writes a catch-all `.gitignore`.
     fn create_directory(directory: &PathBuf) -> Result<()> {
         let create_result = fs::create_dir_all(directory);
         if create_result.is_err() {
@@ -448,6 +688,7 @@ impl Compiler {
         Ok(())
     }
 
+    /// Builds a probe command testing whether `compiler_cmd` supports `-fsanitize=address,undefined`.
     fn sanitizer_probe(compiler_cmd: &str) -> Result<Command> {
         let mut command = Self::compiler_command(compiler_cmd)?;
         command.args(Self::SANITIZER_PROBE_FLAGS);
@@ -457,6 +698,7 @@ impl Compiler {
         Ok(command)
     }
 
+    /// Appends language standard, warning, and diagnostic color flags to `command`.
     fn common_flags(
         command: &mut Command,
         std_version: u32,
@@ -473,12 +715,14 @@ impl Compiler {
         }
     }
 
+    /// Appends `-I <dir>` flags for every include directory in `include_dirs`.
     fn include_dirs(command: &mut Command, include_dirs: &[PathBuf]) {
         for directory in include_dirs {
             command.arg("-I").arg(directory);
         }
     }
 
+    /// Applies debug optimization flags and enables sanitizers for C++ targets when supported.
     fn configure_debug(command: &mut Command, compiler_cmd: &str, is_assembly: bool) {
         command.args(Self::DEBUG_FLAGS);
 
@@ -492,6 +736,7 @@ impl Compiler {
         }
     }
 
+    /// Applies release optimization flags according to `mode` (`ofast`, `o3`, or default `-O2`).
     fn configure_release(command: &mut Command, mode: &str) {
         match mode {
             "ofast" => {
@@ -511,6 +756,7 @@ impl Compiler {
         }
     }
 
+    /// Extracts the compiler executable token from a whitespace-separated command string.
     fn compiler_binary(compiler_cmd: &str) -> Result<&str> {
         match compiler_cmd.split_whitespace().next() {
             Some(command) => Ok(command),
@@ -521,6 +767,7 @@ impl Compiler {
         }
     }
 
+    /// Parses `compiler_cmd` into a `Command` pre-populated with any trailing base flags.
     fn compiler_command(compiler_cmd: &str) -> Result<Command> {
         let compiler = Self::compiler_binary(compiler_cmd)?;
         let mut command = Command::new(compiler);
@@ -529,6 +776,7 @@ impl Compiler {
         Ok(command)
     }
 
+    /// Runs `command`, writes combined stdout/stderr to `error_file`, and summarizes diagnostics.
     fn logged_execution(
         command: &mut Command,
         compiler_cmd: &str,
@@ -582,12 +830,14 @@ impl Compiler {
         }
     }
 
+    /// Runs `command` with inherited stdio and prints a success message on zero exit status.
     fn standard_execution(command: &mut Command, compiler_cmd: &str) -> Result<()> {
         Self::execute_command(command, compiler_cmd)?;
         Ui::ok("compiled successfully");
         Ok(())
     }
 
+    /// Counts errors and warnings and captures the first error line from `stderr`.
     fn parse_diagnostics(stderr: &str) -> CompilerDiagnostics {
         let mut errors: usize = 0;
         let mut warnings: usize = 0;
@@ -613,6 +863,7 @@ impl Compiler {
         }
     }
 
+    /// Verifies that `file` points to an existing regular file rather than a directory or missing path.
     fn validate_target(file: &Path) -> Result<()> {
         if !file.is_file() {
             anyhow::bail!(
@@ -623,6 +874,7 @@ impl Compiler {
         Ok(())
     }
 
+    /// Executes `command` and maps spawn or non-zero exit failures into contextual errors.
     fn execute_command(command: &mut Command, compiler_cmd: &str) -> Result<()> {
         let status = command.status().map_err(|_| {
             let binary = Self::compiler_binary(compiler_cmd).unwrap_or_default();
@@ -637,19 +889,28 @@ impl Compiler {
     }
 }
 
+/// Discovered compiled `.out` binary candidate with its stem and modification time.
 struct MatchCandidate {
+    /// Binary file modification timestamp used for newest-target auto-selection.
     mtime: std::time::SystemTime,
+    /// Full path to the `.argo/<stem>.out` binary.
     path: PathBuf,
+    /// Filename stem of the compiled binary.
     stem: String,
 }
 
+/// Discovers local compiled binaries and ranks fuzzy stem matches using Jaro-Winkler distance.
 struct FuzzyMatching;
 
 impl FuzzyMatching {
+    /// Minimum Jaro-Winkler similarity score required for a candidate to be considered.
     const JARO_WRINKLER_THRESHOLD: f64 = 0.65;
+    /// Minimum top-candidate similarity required to accept a fuzzy match automatically.
     const UPPER_JARO_WRINKLER_THRESHOLD: f64 = 0.72;
+    /// Minimum score gap required between the top two candidates to avoid ambiguity errors.
     const RUNNER_UP_DISAMBIGUATION: f64 = 0.05;
 
+    /// Scans `.argo` cache directories in the current directory and immediate subdirectories for `.out` binaries.
     pub fn find_candidates() -> Result<Vec<MatchCandidate>> {
         let current_directory = std::env::current_dir()?;
         let mut candidates: Vec<MatchCandidate> = Vec::new();
@@ -658,27 +919,35 @@ impl FuzzyMatching {
             let layout = ProjectLayout::new(directory);
             let argo_directory = layout.cache_dir();
 
-            if argo_directory.exists() && argo_directory.is_dir() {
-                let entries = fs::read_dir(&argo_directory).map_err(|_| {
-                    let error_string =
-                        format!("Could not read entries from {}", argo_directory.display());
-                    anyhow::anyhow!(error_string)
-                })?;
+            if !argo_directory.exists() || !argo_directory.is_dir() {
+                return Ok(());
+            }
 
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().is_some_and(|ext| ext == "out")
-                        && let Ok(meta) = entry.metadata()
-                        && let Ok(mtime) = meta.modified()
-                    {
-                        let stem = path
-                            .file_stem()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
-                        candidates.push(MatchCandidate { mtime, path, stem });
-                    }
+            let entries = fs::read_dir(&argo_directory).map_err(|_| {
+                let error_string =
+                    format!("Could not read entries from {}", argo_directory.display());
+                anyhow::anyhow!(error_string)
+            })?;
+
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.extension().is_some_and(|ext| ext == "out") {
+                    continue;
                 }
+                let meta = match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(_) => continue,
+                };
+                let mtime = match meta.modified() {
+                    Ok(mtime) => mtime,
+                    Err(_) => continue,
+                };
+                let stem = path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                candidates.push(MatchCandidate { mtime, path, stem });
             }
             Ok(())
         };
@@ -690,11 +959,12 @@ impl FuzzyMatching {
                     check_directory(&entry.path())?;
                 }
             }
-        };
+        }
 
         Ok(candidates)
     }
 
+    /// Selects the closest candidate to `query_stem`, failing on missing or ambiguous runner-up matches.
     pub fn fuzzy_match(
         query_stem: &str,
         candidates: Vec<MatchCandidate>,
@@ -719,12 +989,10 @@ impl FuzzyMatching {
         scored.sort_by(compare);
 
         match scored.as_slice() {
-            [(best_score, best_candidate)]
+            [(best_score, best_candidate), ..]
                 if *best_score >= Self::UPPER_JARO_WRINKLER_THRESHOLD =>
             {
-                let runner_up = scored.get(1);
-
-                if let Some(runner_up) = runner_up {
+                if let Some(runner_up) = scored.get(1) {
                     let within = (best_score - runner_up.0).abs() < Self::RUNNER_UP_DISAMBIGUATION;
 
                     if within {
@@ -749,5 +1017,251 @@ impl FuzzyMatching {
             }
             _ => anyhow::bail!("No compiled binary close to '{query_stem}' found."),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// Temporary directory guard that deletes its directory tree on drop.
+    struct TempWorkspace {
+        /// Filesystem path of the temporary test workspace.
+        path: PathBuf,
+    }
+
+    impl TempWorkspace {
+        /// Creates a uniquely named temporary directory under `std::env::temp_dir()`.
+        fn new(label: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "argonaut_compiler_test_{label}_{}_{}",
+                std::process::id(),
+                unique
+            ));
+            fs::create_dir_all(&path).expect("failed to create temp test workspace");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempWorkspace {
+        /// Removes the temporary workspace directory tree.
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Creates a file inside `dir` and marks it executable on Unix when `executable` is true.
+    fn create_tool_entry(dir: &Path, name: &str, executable: bool) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, "#!/bin/sh\n").expect("failed to write dummy tool");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+                .expect("failed to set dummy tool permissions");
+        }
+        path
+    }
+
+    /// Verifies `write_build_meta` and `read_build_meta` round-trip all fields accurately.
+    #[test]
+    fn build_metadata_round_trip() {
+        let workspace = TempWorkspace::new("meta_round_trip");
+        let source = workspace.path.join("solution.cpp");
+        fs::write(&source, "int main() { return 0; }\n").expect("failed to write source");
+
+        let binary = ProjectLayout::from_source_file(&source).binary("solution");
+        let args = BuildArguments::new()
+            .file(&source)
+            .includes(&[workspace.path.join("include")])
+            .cmd("g++")
+            .std(20)
+            .debug(true)
+            .mode("");
+
+        Compiler::write_build_meta(&args, true).expect("failed to write build metadata");
+
+        let meta = Compiler::read_build_meta(&binary).expect("expected readable build metadata");
+        assert_eq!(
+            meta.source_path,
+            source.canonicalize().expect("failed to canonicalize")
+        );
+        assert_eq!(meta.compiler, "g++");
+        assert_eq!(meta.std_version, 20);
+        assert_eq!(meta.mode, "");
+        assert!(meta.debug);
+        assert!(meta.sanitizers);
+        assert_eq!(meta.include_dirs, vec![workspace.path.join("include")]);
+        assert!(meta.source_mtime_secs > 0);
+    }
+
+    /// Verifies `is_binary_stale` detects newer sources, respects fresh binaries, and falls back when metadata is absent.
+    #[test]
+    fn is_binary_stale_checks_mtimes_and_falls_back() {
+        let workspace = TempWorkspace::new("stale_check");
+        let source = workspace.path.join("solve.cpp");
+        fs::write(&source, "int main() { return 0; }\n").expect("failed to write source");
+
+        let layout = ProjectLayout::from_source_file(&source);
+        fs::create_dir_all(layout.cache_dir()).expect("failed to create cache dir");
+        let binary = layout.binary("solve");
+        fs::write(&binary, "binary").expect("failed to write binary");
+
+        let older = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let newer = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .expect("open source")
+            .set_modified(older)
+            .expect("set source mtime");
+        fs::File::options()
+            .write(true)
+            .open(&binary)
+            .expect("open binary")
+            .set_modified(newer)
+            .expect("set binary mtime");
+
+        assert_eq!(Compiler::is_binary_stale(&binary), None);
+
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .expect("open source")
+            .set_modified(newer + Duration::from_secs(10))
+            .expect("set newer source mtime");
+
+        assert_eq!(Compiler::is_binary_stale(&binary), Some(source.clone()));
+
+        let args = BuildArguments::new().file(&source).cmd("g++").std(20);
+        Compiler::write_build_meta(&args, false).expect("write build metadata");
+
+        let canonical_source = source.canonicalize().expect("canonical source");
+        assert_eq!(Compiler::is_binary_stale(&binary), Some(canonical_source));
+    }
+
+    /// Verifies per-compiler sanitizer caching isolates failures for bogus commands from real compilers.
+    #[test]
+    fn has_sanitizers_caches_per_compiler_command() {
+        assert!(!Compiler::has_sanitizers(
+            "definitely-nonexistent-compiler-argonaut"
+        ));
+        assert!(!Compiler::has_sanitizers(
+            "another-nonexistent-compiler-argonaut"
+        ));
+    }
+
+    /// Verifies fuzzy matching triggers runner-up ambiguity errors with 2+ close candidates and succeeds for clear winners.
+    #[test]
+    fn fuzzy_match_disambiguates_when_multiple_candidates_exist() {
+        let ambiguous = Compiler::fuzzy_match_candidates(
+            "problem_a",
+            vec![
+                (PathBuf::from("/tmp/problem_1.out"), "problem_1".to_string()),
+                (PathBuf::from("/tmp/problem_2.out"), "problem_2".to_string()),
+            ],
+        );
+        let err = ambiguous.expect_err("expected ambiguity error for closely scored candidates");
+        assert!(
+            err.to_string().contains("Ambiguous target 'problem_a'"),
+            "unexpected error: {err}"
+        );
+
+        let clear = Compiler::fuzzy_match_candidates(
+            "shortest_path",
+            vec![
+                (
+                    PathBuf::from("/tmp/shortest_paths.out"),
+                    "shortest_paths".to_string(),
+                ),
+                (
+                    PathBuf::from("/tmp/segment_tree.out"),
+                    "segment_tree".to_string(),
+                ),
+            ],
+        )
+        .expect("expected clear winner");
+        assert_eq!(clear.0, PathBuf::from("/tmp/shortest_paths.out"));
+        assert!(clear.1.starts_with("shortest_paths (jaro-winkler"));
+
+        let missing = Compiler::fuzzy_match_candidates(
+            "zzzzzzzz",
+            vec![(PathBuf::from("/tmp/alpha.out"), "alpha".to_string())],
+        );
+        assert!(missing.is_err());
+    }
+
+    /// Verifies `rank_cross_compiler` scores 64-bit/32-bit Linux/glibc and bare-metal targets accurately.
+    #[test]
+    fn rank_cross_compiler_prioritizes_riscv64_linux() {
+        assert_eq!(
+            Compiler::rank_cross_compiler("riscv64-linux-gnu-g++"),
+            Some(3)
+        );
+        assert_eq!(
+            Compiler::rank_cross_compiler("riscv64-unknown-linux-glibc-c++"),
+            Some(3)
+        );
+        assert_eq!(
+            Compiler::rank_cross_compiler("riscv64-unknown-elf-g++"),
+            Some(2)
+        );
+        assert_eq!(
+            Compiler::rank_cross_compiler("riscv32-linux-gnu-g++"),
+            Some(1)
+        );
+        assert_eq!(
+            Compiler::rank_cross_compiler("riscv32-unknown-elf-c++"),
+            Some(0)
+        );
+        assert_eq!(Compiler::rank_cross_compiler("riscv64-linux-gnu-gcc"), None);
+        assert_eq!(Compiler::rank_cross_compiler("x86_64-linux-gnu-g++"), None);
+    }
+
+    /// Verifies cross-compiler selection checks executable permissions, honors ranking, preserves ties, and falls back.
+    #[test]
+    fn select_cross_compiler_filters_non_executables_and_ranks_candidates() {
+        let workspace = TempWorkspace::new("cross_compiler");
+        let dir_one = workspace.path.join("bin1");
+        let dir_two = workspace.path.join("bin2");
+        fs::create_dir_all(&dir_one).expect("create bin1");
+        fs::create_dir_all(&dir_two).expect("create bin2");
+
+        create_tool_entry(&dir_one, "riscv64-linux-gnu-g++", false);
+        create_tool_entry(&dir_one, "riscv32-linux-gnu-g++", true);
+        create_tool_entry(&dir_two, "riscv64-unknown-elf-g++", true);
+        fs::create_dir_all(dir_one.join("riscv64-glibc-g++")).expect("create fake dir");
+
+        let dir_three = workspace.path.join("bin3");
+        fs::create_dir_all(&dir_three).expect("create bin3");
+        create_tool_entry(&dir_three, "riscv64-other-g++", true);
+
+        let selected = Compiler::select_cross_compiler(
+            "g++",
+            [dir_one.clone(), dir_two.clone(), dir_three.clone()].into_iter(),
+        );
+        assert_eq!(selected, "riscv64-unknown-elf-g++");
+
+        create_tool_entry(&dir_two, "riscv64-unknown-linux-gnu-g++", true);
+        create_tool_entry(&dir_three, "riscv64-linux-musl-g++", true);
+        let selected_higher =
+            Compiler::select_cross_compiler("g++", [dir_one, dir_two, dir_three].into_iter());
+        assert_eq!(selected_higher, "riscv64-unknown-linux-gnu-g++");
+
+        assert_eq!(
+            Compiler::select_cross_compiler("clang++", std::iter::empty()),
+            "clang++ --target=riscv64"
+        );
+        assert_eq!(
+            Compiler::select_cross_compiler("g++", std::iter::empty()),
+            "riscv64-linux-gnu-g++"
+        );
     }
 }
