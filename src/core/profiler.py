@@ -1,20 +1,35 @@
+import json
+import os
+import re
+import shutil
 import subprocess
 import sys
-import shutil
-import re
 import tempfile
-import os
+
+
+def c_locale_env():
+    """Return a copy of the process environment with LC_ALL forced to C."""
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    return env
 
 
 def check_tool(name):
+    """Return True if an executable named ``name`` is available in PATH."""
     return shutil.which(name) is not None
 
 
 def run_tool(cmd, stdin_file=None, timeout=10):
+    """Execute ``cmd`` under LC_ALL=C with optional stdin redirection and timeout."""
     input_fd = open(stdin_file, "r") if stdin_file else None
     try:
         res = subprocess.run(
-            cmd, stdin=input_fd, capture_output=True, text=True, timeout=timeout
+            cmd,
+            stdin=input_fd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=c_locale_env(),
         )
         return res
     except subprocess.TimeoutExpired:
@@ -29,6 +44,7 @@ def run_tool(cmd, stdin_file=None, timeout=10):
 
 
 def get_input_files(input_path):
+    """Resolve ``input_path`` to a sorted list of test input files or a single file path."""
     if not input_path:
         return []
     if os.path.isdir(input_path):
@@ -45,7 +61,34 @@ def get_input_files(input_path):
     return []
 
 
+def parse_perf_stat_lines(lines):
+    """Parse ``perf stat -x;`` output lines into a mapping of event names to integer counts."""
+    parsed = {}
+    for line in lines:
+        if line.startswith("#"):
+            continue
+        parts = line.split(";")
+        if len(parts) < 3:
+            continue
+        val = parts[0].strip()
+        clean_event = parts[2].strip().split(":")[0]
+        if (
+            not val
+            or not clean_event
+            or "not supported" in val.lower()
+            or "<not counted>" in val.lower()
+        ):
+            continue
+        try:
+            numeric_val = int(float(val.replace(",", "")))
+            parsed[clean_event] = parsed.get(clean_event, 0) + numeric_val
+        except (ValueError, OverflowError):
+            pass
+    return parsed
+
+
 def run_perf(binary, input_files):
+    """Collect and emit cumulative hardware performance counter statistics via ``perf stat``."""
     if not check_tool("perf"):
         print("@@ARGO_ERR@@'perf' is not installed or not in PATH.")
         return
@@ -55,6 +98,8 @@ def run_perf(binary, input_files):
         "instructions",
         "cache-references",
         "cache-misses",
+        "L1-dcache-loads",
+        "L1-dcache-load-misses",
         "branches",
         "branch-misses",
     ]
@@ -85,24 +130,8 @@ def run_perf(binary, input_files):
                 )
                 continue
 
-        for line in res.stderr.splitlines():
-            if line.startswith("#"):
-                continue
-            parts = line.split(";")
-            if len(parts) >= 3:
-                val, event = parts[0].strip(), parts[2].strip()
-                clean_event = event.split(":")[0]
-                if (
-                    val
-                    and clean_event
-                    and "not supported" not in val.lower()
-                    and "<not counted>" not in val.lower()
-                ):
-                    try:
-                        numeric_val = int(val.replace(",", "").replace(".", ""))
-                        stats[clean_event] = stats.get(clean_event, 0) + numeric_val
-                    except ValueError:
-                        pass
+        for event, numeric_val in parse_perf_stat_lines(res.stderr.splitlines()).items():
+            stats[event] = stats.get(event, 0) + numeric_val
 
     if not stats:
         print("@@ARGO_ERR@@No counter values collected.")
@@ -126,10 +155,18 @@ def run_perf(binary, input_files):
         and stats["cache-references"] > 0
     ):
         cache_rate = (stats["cache-misses"] / stats["cache-references"]) * 100
-        print(f"@@ARGO_STAT@@L1 Cache Miss Rate@@{cache_rate:.2f}% (Target: <5.00%)")
+        print(f"@@ARGO_STAT@@LLC Cache Miss Rate@@{cache_rate:.2f}% (Target: <5.00%)")
+    if (
+        "L1-dcache-loads" in stats
+        and "L1-dcache-load-misses" in stats
+        and stats["L1-dcache-loads"] > 0
+    ):
+        l1d_rate = (stats["L1-dcache-load-misses"] / stats["L1-dcache-loads"]) * 100
+        print(f"@@ARGO_STAT@@L1D Cache Miss Rate@@{l1d_rate:.2f}% (Target: <5.00%)")
 
 
 def run_perf_sampling(binary, input_files):
+    """Sample CPU hotspots via ``perf record`` and report top functions and instructions."""
     if not check_tool("perf"):
         return
 
@@ -217,7 +254,11 @@ def run_perf_sampling(binary, input_files):
             "-n",
         ]
         report_res = subprocess.run(
-            report_cmd, capture_output=True, text=True, timeout=5
+            report_cmd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=c_locale_env(),
         )
 
         if report_res.returncode == 0:
@@ -250,7 +291,11 @@ def run_perf_sampling(binary, input_files):
             "--no-source",
         ]
         annotate_res = subprocess.run(
-            annotate_cmd, capture_output=True, text=True, timeout=5
+            annotate_cmd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=c_locale_env(),
         )
 
         if annotate_res.returncode == 0:
@@ -297,6 +342,7 @@ def run_perf_sampling(binary, input_files):
 
 
 def run_valgrind(binary, input_files):
+    """Run Valgrind Cachegrind across ``input_files`` and emit cache miss summaries."""
     if not check_tool("valgrind"):
         print("@@ARGO_ERR@@'valgrind' is not installed or not in PATH.")
         return
@@ -344,6 +390,7 @@ def run_valgrind(binary, input_files):
             print(f"@@ARGO_INFO@@{key} (cumulative): {val:,}")
 
     def get_metric(pattern):
+        """Return the first aggregated Cachegrind metric matching ``pattern``, or 0."""
         for k, v in total_metrics.items():
             if re.search(pattern, k):
                 return v
@@ -369,6 +416,7 @@ def run_valgrind(binary, input_files):
 
 
 def run_mca(asm_file):
+    """Run ``llvm-mca`` on ``asm_file`` and emit key microarchitectural throughput metrics."""
     if not check_tool("llvm-mca"):
         print("@@ARGO_ERR@@'llvm-mca' is not installed or not in PATH.")
         return
@@ -403,36 +451,89 @@ def run_mca(asm_file):
                 print(f"@@ARGO_INFO@@{stripped}")
 
 
+def build_vectorization_command(
+    compiler, source_file, cpp_std="20", mode="", include_dirs=None
+):
+    """Construct the compiler command for loop auto-vectorization diagnostics."""
+    compiler_parts = compiler.split()
+    if not compiler_parts:
+        return []
+
+    base_compiler = compiler_parts[0]
+    is_clang = "clang" in base_compiler.lower()
+
+    mode_key = (mode or "").lower()
+    if mode_key == "o3":
+        opt_flags = ["-O3"]
+    elif mode_key == "ofast":
+        opt_flags = ["-O3", "-ffast-math"]
+    else:
+        opt_flags = ["-O2"]
+
+    cmd = list(compiler_parts)
+    cmd.append(f"-std=c++{cpp_std}")
+    cmd.append("-DLOCAL")
+    for inc_dir in include_dirs or []:
+        cmd.extend(["-I", inc_dir])
+    cmd.extend(opt_flags)
+
+    if is_clang:
+        cmd.append("-Rpass-missed=loop-vectorize")
+    else:
+        cmd.extend(["-ftree-vectorize", "-fopt-info-vec-missed"])
+
+    cmd.extend(["-c", source_file, "-o", os.devnull])
+    return cmd
+
+
 def run_vectorization_report(compiler, source_file):
-    if not compiler or not source_file or not os.path.exists(source_file):
+    """Compile ``source_file`` with vectorization remarks enabled and emit missed vectorization info."""
+    if not compiler or not compiler.strip() or not source_file or not os.path.exists(source_file):
         return
 
     print("@@ARGO_SECTION@@Compiler Vectorization Diagnostics")
 
-    compiler_parts = compiler.split()
-    base_compiler = compiler_parts[0]
-    is_clang = "clang" in base_compiler.lower()
+    cpp_std = os.environ.get("ARGO_CPP_STD", "20").strip() or "20"
+    mode = os.environ.get("ARGO_BUILD_MODE", "").strip()
+    raw_includes = os.environ.get("ARGO_INCLUDE_DIRS", "[]")
+    try:
+        parsed_includes = json.loads(raw_includes)
+        include_dirs = (
+            [str(d) for d in parsed_includes]
+            if isinstance(parsed_includes, list)
+            else []
+        )
+    except (ValueError, TypeError):
+        include_dirs = []
 
-    cmd = list(compiler_parts)
-    if is_clang:
-        cmd.extend(
-            ["-O2", "-Rpass-missed=loop-vectorize", "-c", source_file, "-o", os.devnull]
-        )
-    else:
-        cmd.extend(
-            [
-                "-O2",
-                "-ftree-vectorize",
-                "-fopt-info-vec-missed",
-                "-c",
-                source_file,
-                "-o",
-                os.devnull,
-            ]
-        )
+    cmd = build_vectorization_command(
+        compiler,
+        source_file,
+        cpp_std=cpp_std,
+        mode=mode,
+        include_dirs=include_dirs,
+    )
+    if not cmd:
+        return
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=c_locale_env(),
+        )
+        if res.returncode != 0:
+            first_err = next(
+                (line.strip() for line in res.stderr.splitlines() if line.strip()),
+                f"exit code {res.returncode}",
+            )
+            print(
+                f"@@ARGO_ERR@@Vectorization diagnostics failed to compile: {first_err}"
+            )
+            return
+
         report = res.stderr
 
         issues = 0
@@ -458,6 +559,7 @@ def run_vectorization_report(compiler, source_file):
 
 
 def run_size_analysis(binary):
+    """Inspect ELF section sizes via ``size`` and emit text, data, and bss footprints."""
     if not check_tool("size"):
         return
 
@@ -490,6 +592,7 @@ def run_size_analysis(binary):
 
 
 def main():
+    """Entry point orchestrating perf, Cachegrind, llvm-mca, vectorization, and size checks."""
     if len(sys.argv) < 6:
         print("@@ARGO_ERR@@Insufficient arguments supplied to profiler script.")
         return
@@ -501,13 +604,30 @@ def main():
     compiler = sys.argv[5] if sys.argv[5] != "none" else None
 
     input_files = get_input_files(input_path)
+    interactive_temp = None
 
-    run_perf(binary, input_files)
-    run_perf_sampling(binary, input_files)
-    run_valgrind(binary, input_files)
-    run_mca(asm_file)
-    run_vectorization_report(compiler, source_file)
-    run_size_analysis(binary)
+    try:
+        if input_path is None:
+            stdin_data = sys.stdin.read()
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".txt", delete=False
+            ) as tmp:
+                tmp.write(stdin_data)
+                interactive_temp = tmp.name
+            input_files = [interactive_temp]
+
+        run_perf(binary, input_files)
+        run_perf_sampling(binary, input_files)
+        run_valgrind(binary, input_files)
+        run_mca(asm_file)
+        run_vectorization_report(compiler, source_file)
+        run_size_analysis(binary)
+    finally:
+        if interactive_temp and os.path.exists(interactive_temp):
+            try:
+                os.remove(interactive_temp)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":
