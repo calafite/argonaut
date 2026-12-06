@@ -1,1 +1,4 @@
 /target
+/SPECS.md
+__pycache__/
+*.pyc
