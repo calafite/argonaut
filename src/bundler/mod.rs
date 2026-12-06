@@ -1,5 +1,7 @@
 /// Comment stripping utility for C and C++ source files.
 pub mod comment;
+/// Preprocessor `LOCAL` guard stripping utility for C and C++ source files.
+pub mod local_strip;
 /// C++ token-based minifier and macro compressor.
 pub mod minify;
 /// `#include` directive parser and search-path resolver.
@@ -8,9 +10,11 @@ pub mod resolver;
 pub mod strategies;
 
 use crate::config::settings::Configuration;
+use crate::utils::clipboard::Clipboard;
 use crate::utils::paths::PathUtilities;
 use crate::utils::ui::Ui;
 use anyhow::{Context, Result};
+use local_strip::LocalStripper;
 use resolver::Resolver;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -89,6 +93,26 @@ impl Drop for TempBundleFile {
     }
 }
 
+/// Options customizing header bundling, local-guard stripping, minification, verification, and
+/// clipboard copy.
+#[derive(Debug, Clone, Default)]
+pub struct BundleOptions {
+    /// Optional custom destination path for the bundled output file.
+    pub out: Option<PathBuf>,
+    /// Additional include directories provided via CLI flags.
+    pub include_dirs: Vec<String>,
+    /// Whether to minify identifiers and macros after bundling.
+    pub minify: bool,
+    /// Header bundling strategy (`TreeSitter` or `Topological`).
+    pub strategy: BundleStrategyKind,
+    /// Whether to verify syntax with `-fsyntax-only` before writing the output file.
+    pub verify: bool,
+    /// Whether to strip `#ifdef LOCAL` / `#ifndef LOCAL` debug blocks from the bundled output.
+    pub strip_local: bool,
+    /// Whether to copy the final bundled source code to the system clipboard.
+    pub copy: bool,
+}
+
 /// Orchestrates C++ header resolution, bundling, optional minification, and syntax verification.
 pub struct Bundler {
     /// Include path resolver shared across bundling strategies.
@@ -96,52 +120,62 @@ pub struct Bundler {
 }
 
 impl Bundler {
-    /// Executes the `argo bundle` command with optional minification and syntax verification.
+    /// Executes the `argo bundle` command with optional local-guard stripping, minification,
+    /// syntax verification, and clipboard copy.
     pub fn execute_bundle(
         file: &Path,
-        out: Option<&Path>,
-        cli_includes: &[String],
-        minify: bool,
-        strategy: BundleStrategyKind,
-        verify: bool,
+        options: BundleOptions,
         config: &Configuration,
     ) -> Result<()> {
-        let directories = PathUtilities::get_include_dirs(cli_includes, config, file);
+        let directories = PathUtilities::get_include_dirs(&options.include_dirs, config, file);
 
         Ui::section("Bundler");
         Ui::meta("source", file.display());
 
         let bundler = Self::new(directories);
-        let mut bundled = bundler.bundle_with_strategy(file, strategy)?;
+        let mut bundled = bundler.bundle_with_strategy(file, options.strategy)?;
 
-        if minify {
+        if options.strip_local {
+            Ui::meta("strip-local", "enabled");
+            bundled = LocalStripper::strip_local(&bundled);
+        }
+
+        if options.minify {
             Ui::meta("minify", "enabled");
             let original_len = bundled.len();
             bundled = minify::Minifier::minify(&bundled);
             let new_len = bundled.len();
+            let reduction = if original_len > 0 {
+                100.0 - (new_len as f64 / original_len as f64) * 100.0
+            } else {
+                0.0
+            };
             Ui::info(format!(
                 "Compressed from {} bytes to {} bytes ({:.1}% reduction)",
-                original_len,
-                new_len,
-                100.0 - (new_len as f64 / original_len as f64) * 100.0
+                original_len, new_len, reduction
             ));
         }
 
-        if verify {
+        if options.verify {
             Self::verify_bundle(&bundled, config)?;
             Ui::ok("bundle syntax verified");
         }
 
-        let out_path = match out {
-            Some(path) => path.to_path_buf(),
+        let out_path = match options.out {
+            Some(path) => path,
             None => {
                 let stem = file.file_stem().unwrap_or_default().to_string_lossy();
                 file.with_file_name(format!("{}_bundled.cpp", stem))
             }
         };
 
-        std::fs::write(&out_path, bundled)?;
+        std::fs::write(&out_path, &bundled)?;
         Ui::ok(format!("bundled to {}", out_path.display()));
+
+        if options.copy {
+            let tool = Clipboard::copy_text(&bundled)?;
+            Ui::ok(format!("copied bundle to clipboard via {}", tool));
+        }
         Ok(())
     }
 

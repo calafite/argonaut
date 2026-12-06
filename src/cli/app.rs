@@ -3,7 +3,7 @@ use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Args, Parser, Subcommand, ValueHint};
 use std::path::PathBuf;
 
-use crate::bundler::{BundleStrategyKind, Bundler};
+use crate::bundler::{BundleOptions, BundleStrategyKind, Bundler};
 use crate::config::settings::{ConfigManager, Configuration};
 use crate::core::cases::CaseManager;
 use crate::core::clean::Cleaner;
@@ -16,7 +16,7 @@ use crate::core::profiler::Profiler;
 use crate::core::scaffold::Scaffold;
 use crate::core::stress::{StressConfig, StressTester};
 use crate::core::tester::{TestOptions, Tester};
-use crate::parser::server::ProblemListener;
+use crate::parser::server::{ListenOptions, ProblemListener};
 
 /// Top-level Argonaut CLI parser dispatching subcommands.
 #[derive(Parser)]
@@ -435,20 +435,29 @@ pub struct BundleArgs {
     /// Verify bundled C++ syntax with `-fsyntax-only` before writing the output
     #[arg(long)]
     pub verify: bool,
+
+    /// Strip `#ifdef LOCAL` / `#ifndef LOCAL` debug blocks from the bundled output
+    #[arg(long)]
+    pub strip_local: bool,
+
+    /// Copy the final bundled source code to the system clipboard
+    #[arg(long)]
+    pub copy: bool,
 }
 
 impl BundleArgs {
     /// Executes the `bundle` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
-        Bundler::execute_bundle(
-            &self.file,
-            self.out.as_deref(),
-            &self.include_dirs,
-            self.minify,
-            self.strategy,
-            self.verify,
-            config,
-        )
+        let options = BundleOptions {
+            out: self.out,
+            include_dirs: self.include_dirs,
+            minify: self.minify,
+            strategy: self.strategy,
+            verify: self.verify,
+            strip_local: self.strip_local,
+            copy: self.copy,
+        };
+        Bundler::execute_bundle(&self.file, options, config)
     }
 }
 
@@ -525,12 +534,26 @@ pub struct ListenArgs {
     /// Extract short problem codes from URLs (e.g. '1900A') rather than full problem names
     #[arg(short, long)]
     pub short: bool,
+
+    /// Nest batched contest problems inside a sanitized contest group subdirectory
+    #[arg(long)]
+    pub group_batch: bool,
+
+    /// Stop the listener automatically after receiving the final problem in a batch
+    #[arg(long)]
+    pub exit_after_batch: bool,
 }
 
 impl ListenArgs {
     /// Executes the `listen` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
-        ProblemListener::execute_listen(self.port, self.short, config)
+        let options = ListenOptions {
+            port: self.port,
+            short_override: self.short,
+            group_batch: self.group_batch,
+            exit_after_batch: self.exit_after_batch,
+        };
+        ProblemListener::execute_listen_with_options(options, config)
     }
 }
 

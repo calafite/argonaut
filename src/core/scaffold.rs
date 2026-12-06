@@ -69,14 +69,27 @@ impl Scaffold {
         Self::build_write(&target, Self::EMPTY, template)
     }
 
-    /// Scaffolds a parsed problem workspace and returns `true` if a new `.cpp` file was written.
+    /// Scaffolds a parsed problem workspace in the current working directory and returns `true`
+    /// if a new `.cpp` file was written.
     pub fn from_parsed(
         name: &str,
         payload: &ProblemPayload,
         config: &Configuration,
     ) -> Result<bool> {
+        let current = std::env::current_dir().context("Failed to determine current directory")?;
+        Self::from_parsed_in_dir(&current, name, payload, config)
+    }
+
+    /// Scaffolds a parsed problem workspace inside `<base_dir>/<name>/<name>.cpp` and returns
+    /// `true` if a new `.cpp` file was written.
+    pub fn from_parsed_in_dir(
+        base_dir: &Path,
+        name: &str,
+        payload: &ProblemPayload,
+        config: &Configuration,
+    ) -> Result<bool> {
         Self::validate_name(name)?;
-        let target = Self::prepare_target(name)?;
+        let target = Self::prepare_target_in_dir(base_dir, name)?;
         if target.exists() {
             Ui::warn(format!(
                 "Existing source file preserved at {} (not overwritten)",
@@ -99,7 +112,13 @@ impl Scaffold {
     /// Creates the `<cwd>/<name>` workspace directory and returns `<cwd>/<name>/<name>.cpp`.
     fn prepare_target(name: &str) -> Result<PathBuf> {
         let current = std::env::current_dir().context("Failed to determine current directory")?;
-        let directory = current.join(name);
+        Self::prepare_target_in_dir(&current, name)
+    }
+
+    /// Creates the `<base_dir>/<name>` workspace directory and returns
+    /// `<base_dir>/<name>/<name>.cpp`.
+    fn prepare_target_in_dir(base_dir: &Path, name: &str) -> Result<PathBuf> {
+        let directory = base_dir.join(name);
 
         if !directory.exists() {
             let closure = || format!("Failed to create directory layout: {}", directory.display());
