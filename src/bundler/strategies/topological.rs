@@ -6,9 +6,14 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Bundles C++ source files by topologically inlining `#include` dependencies in DFS post-order
+/// while deduplicating visited files and hoisting system headers.
 pub struct TopologicalInliner {
+    /// Canonical paths of headers whose contents have already been emitted.
     emitted: HashSet<PathBuf>,
+    /// Active DFS recursion stack used to detect circular `#include` graphs.
     call_stack: HashSet<PathBuf>,
+    /// Unresolved system or external `#include` targets hoisted to the bundle header.
     system_includes: HashSet<String>,
 }
 
@@ -19,6 +24,7 @@ impl Default for TopologicalInliner {
 }
 
 impl TopologicalInliner {
+    /// Creates an empty [`TopologicalInliner`] state.
     pub fn new() -> Self {
         Self {
             emitted: HashSet::new(),
@@ -27,6 +33,7 @@ impl TopologicalInliner {
         }
     }
 
+    /// Recursively visits `file`, detects cycles, and appends non-include lines to `output`.
     fn dfs(&mut self, file: &Path, resolver: &Resolver, output: &mut String) -> Result<()> {
         let canon = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
 
@@ -54,6 +61,7 @@ impl TopologicalInliner {
         Ok(())
     }
 
+    /// Processes a single line, recursively inlining resolved headers or recording system includes.
     fn process_line(
         &mut self,
         raw_line: &str,
@@ -83,6 +91,7 @@ impl TopologicalInliner {
         Ok(())
     }
 
+    /// Formats an unresolved include target back into `"..."` or `<...>` syntax.
     fn format_include(path: &str, is_quote: bool) -> String {
         if is_quote {
             format!("\"{path}\"")
@@ -93,6 +102,7 @@ impl TopologicalInliner {
 }
 
 impl BundleStrategy for TopologicalInliner {
+    /// Inlines all local headers reachable from `entry` and emits hoisted system headers first.
     fn bundle(&mut self, entry: &Path, resolver: &Resolver) -> Result<String> {
         let mut body = String::new();
         self.dfs(entry, resolver, &mut body)?;

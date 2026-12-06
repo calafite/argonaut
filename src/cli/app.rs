@@ -3,7 +3,7 @@ use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Args, Parser, Subcommand, ValueHint};
 use std::path::PathBuf;
 
-use crate::bundler::Bundler;
+use crate::bundler::{BundleStrategyKind, Bundler};
 use crate::config::settings::Configuration;
 use crate::core::compiler::Compiler;
 use crate::core::formatter::Formatter;
@@ -250,32 +250,44 @@ impl NewArgs {
     }
 }
 
+/// Arguments for the `argo bundle` subcommand.
 #[derive(Args)]
 pub struct BundleArgs {
-    /// Entry point C++ source file containing main()
+    /// Entry point C++ source file containing `main()`
     #[arg(value_hint = ValueHint::FilePath)]
     pub file: PathBuf,
 
-    /// Destination path for the bundled output [default: <stem>_bundled.cpp]
+    /// Destination path for the bundled output (default: `<stem>_bundled.cpp`)
     #[arg(short, long)]
     pub out: Option<PathBuf>,
 
-    /// Directory paths to search when resolving custom #include headers
+    /// Directory paths to search when resolving custom `#include` headers
     #[arg(short = 'I', long = "include")]
     pub include_dirs: Vec<String>,
 
     /// Aggressively compress and minify identifiers using preprocessor macros
     #[arg(short = 'M', long)]
     pub minify: bool,
+
+    /// Header bundling strategy to apply (`tree-sitter` or `topological`)
+    #[arg(long, value_enum, default_value_t = BundleStrategyKind::TreeSitter)]
+    pub strategy: BundleStrategyKind,
+
+    /// Verify bundled C++ syntax with `-fsyntax-only` before writing the output
+    #[arg(long)]
+    pub verify: bool,
 }
 
 impl BundleArgs {
+    /// Executes the `bundle` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
         Bundler::execute_bundle(
             &self.file,
             self.out.as_deref(),
             &self.include_dirs,
             self.minify,
+            self.strategy,
+            self.verify,
             config,
         )
     }
