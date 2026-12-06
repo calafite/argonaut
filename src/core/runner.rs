@@ -177,9 +177,19 @@ impl Runner {
         }
     }
 
-    /// Runs `binary` interactively or with `in.txt` using default `RunnerFlags`.
+    /// Runs `binary` interactively or with `in.txt`, adapting sandbox flags for sanitizer builds.
+    ///
+    /// Detects AddressSanitizer or UndefinedBehaviorSanitizer instrumentation via
+    /// [`Self::is_sanitizer_binary`] and sets [`RunnerFlags::allow_threads`] and
+    /// [`RunnerFlags::skip_rlimit_as`] accordingly before streaming child output.
     pub fn run(binary: &Path, use_file: bool) -> Result<()> {
-        Self::with_flags(binary, use_file, RunnerFlags::default())
+        let is_san = Self::is_sanitizer_binary(binary);
+        let flags = RunnerFlags {
+            allow_threads: is_san,
+            skip_rlimit_as: is_san,
+            ..RunnerFlags::default()
+        };
+        Self::with_flags(binary, use_file, flags)
     }
 
     /// Streams `binary` output directly to the terminal and displays timing or crash traces.
@@ -339,7 +349,29 @@ impl Runner {
         Ok((status, exec_time, peak_memory_kb, timed_out))
     }
 
-    /// Configures a `Command` with deterministic thread envs, pre-exec sandbox/limits, and stdio.
+    /// Disables LeakSanitizer in `ASAN_OPTIONS` on `command` unless `detect_leaks=` is already set.
+    ///
+    /// LeakSanitizer requires `ptrace` permissions restricted by the seccomp sandbox, so this
+    /// preserves any existing `ASAN_OPTIONS` directives while appending or setting `detect_leaks=0`.
+    #[cfg(target_os = "linux")]
+    fn apply_sanitizer_env(command: &mut Command) {
+        let value = match std::env::var("ASAN_OPTIONS") {
+            Ok(existing) => {
+                if existing.contains("detect_leaks=") {
+                    return;
+                }
+                if existing.is_empty() {
+                    "detect_leaks=0".to_string()
+                } else {
+                    format!("{existing}:detect_leaks=0")
+                }
+            }
+            Err(_) => "detect_leaks=0".to_string(),
+        };
+        command.env("ASAN_OPTIONS", value);
+    }
+
+    /// Configures a `Command` with deterministic thread envs, sanitizer env, pre-exec sandbox/limits, and stdio.
     fn child_command(
         binary: &Path,
         use_file: bool,
@@ -353,6 +385,9 @@ impl Runner {
         child_command.env("OPENBLAS_NUM_THREADS", "1");
         child_command.env("VECLIB_MAXIMUM_THREADS", "1");
         child_command.env("NUMEXPR_NUM_THREADS", "1");
+
+        #[cfg(target_os = "linux")]
+        Self::apply_sanitizer_env(&mut child_command);
 
         #[cfg(unix)]
         {
