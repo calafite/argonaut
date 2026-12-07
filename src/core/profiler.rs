@@ -55,7 +55,7 @@ impl ProfileBuildContext {
         }
 
         let include_dirs = match source {
-            Some(src) => PathUtilities::get_include_dirs(&[], config, src)
+            Some(src) => PathUtilities::include_dirs(&[], config, src)
                 .into_iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),

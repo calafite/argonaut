@@ -60,7 +60,7 @@ fn default_std() -> u32 {
 }
 
 /// Resolves the `Config.toml` path inside `project_dirs`.
-fn config_path(project_dirs: ProjectDirs) -> PathBuf {
+fn default_path(project_dirs: ProjectDirs) -> PathBuf {
     project_dirs.config_dir().join(CONFIG_FILE)
 }
 
@@ -80,7 +80,7 @@ impl Default for BuildConfig {
 impl Configuration {
     /// Loads `Config.toml` from the platform config directory, returning defaults if absent.
     pub fn load() -> Result<Self> {
-        let config_file = ConfigManager::config_file_path()?;
+        let config_file = ConfigManager::config_path()?;
 
         if !config_file.exists() {
             return Self::ok_default();
@@ -89,22 +89,22 @@ impl Configuration {
         let contents = match fs::read_to_string(&config_file) {
             Ok(contents) => contents,
             Err(error) => {
-                let error_string = format!(
+                let err_msg = format!(
                     "Failed to read configuration file {}",
                     config_file.display()
                 );
-                return Err(error).context(error_string);
+                return Err(error).context(err_msg);
             }
         };
 
         let configuration: Configuration = match toml::from_str(&contents) {
             Ok(configuration) => configuration,
             Err(error) => {
-                let error_string = format!(
+                let err_msg = format!(
                     "Failed to parse configuration file {}",
                     config_file.display()
                 );
-                return Err(error).context(error_string);
+                return Err(error).context(err_msg);
             }
         };
 
@@ -122,13 +122,13 @@ pub struct ConfigManager;
 
 impl ConfigManager {
     /// Resolves the full path to the active `Config.toml` file.
-    pub fn config_file_path() -> Result<PathBuf> {
+    pub fn config_path() -> Result<PathBuf> {
         let project_dirs = match PathUtilities::project_dirs() {
             Some(directories) => directories,
             None => bail!("Could not resolve configuration directory"),
         };
 
-        Ok(config_path(project_dirs))
+        Ok(default_path(project_dirs))
     }
 
     /// Writes a default pretty-printed `Config.toml` at `path`, guarding overwrites unless `force` is set.
@@ -141,25 +141,26 @@ impl ConfigManager {
         }
 
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
+            let dir_err = || {
                 format!(
                     "Failed to create configuration directory {}",
                     parent.display()
                 )
-            })?;
+            };
+            fs::create_dir_all(parent).with_context(dir_err)?;
         }
 
         let default_toml = toml::to_string_pretty(&Configuration::default())
             .context("Failed to serialize default configuration")?;
-        fs::write(path, default_toml)
-            .with_context(|| format!("Failed to write configuration file {}", path.display()))?;
+        let write_err = || format!("Failed to write configuration file {}", path.display());
+        fs::write(path, default_toml).with_context(write_err)?;
 
         Ok(true)
     }
 
     /// Executes `argo config` subcommand actions (`--init`, `--path`, and `--show`).
     pub fn execute_config(init: bool, path: bool, show: bool, force: bool) -> Result<()> {
-        let config_file = Self::config_file_path()?;
+        let config_file = Self::config_path()?;
 
         if init {
             Self::init_at(&config_file, force)?;

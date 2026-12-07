@@ -151,7 +151,7 @@ impl CompDb {
         }
         arguments.push("-O2".to_string());
 
-        for include_dir in PathUtilities::get_include_dirs(&[], config, &canonical_file) {
+        for include_dir in PathUtilities::include_dirs(&[], config, &canonical_file) {
             arguments.push("-I".to_string());
             arguments.push(include_dir.to_string_lossy().into_owned());
         }

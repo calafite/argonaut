@@ -166,7 +166,7 @@ impl Tester {
                 .debug(meta.debug)
                 .log(config.build.log_file),
             None => {
-                let include_dirs = PathUtilities::get_include_dirs(&[], config, source_path);
+                let include_dirs = PathUtilities::include_dirs(&[], config, source_path);
                 BuildArguments::new()
                     .file(source_path)
                     .includes(&include_dirs)
@@ -339,7 +339,7 @@ impl Tester {
                     }
                 }
                 Err(error) => {
-                    Ui::test_result_with_mem(id, "ERR", 0.0, None, "Execution Failed");
+                    Ui::test_metric(id, "ERR", 0.0, None, "Execution Failed");
                     println!("  {}", error.to_string().red());
                 }
             }
@@ -417,17 +417,17 @@ impl Tester {
         let peak_kb = (result.peak_memory_kb > 0).then_some(result.peak_memory_kb);
 
         if result.timed_out {
-            Ui::test_result_with_mem(id, "TLE", time_ms, peak_kb, "Time Limit Exceeded");
+            Ui::test_metric(id, "TLE", time_ms, peak_kb, "Time Limit Exceeded");
             return false;
         }
 
         if Self::is_memory_limit_exceeded(result, limits.memory_limit_mb) {
-            Ui::test_result_with_mem(id, "MLE", time_ms, peak_kb, "Memory Limit Exceeded");
+            Ui::test_metric(id, "MLE", time_ms, peak_kb, "Memory Limit Exceeded");
             return false;
         }
 
         if !result.status.success() {
-            Ui::test_result_with_mem(id, "RTE", time_ms, peak_kb, "Runtime Error");
+            Ui::test_metric(id, "RTE", time_ms, peak_kb, "Runtime Error");
             if !result.stderr.is_empty() {
                 println!("{}", result.stderr.trim().dimmed());
             }
@@ -450,11 +450,11 @@ impl Tester {
         }
 
         if Self::validate_output_with_options(&result.stdout, expected, options) {
-            Ui::test_result_with_mem(id, "AC", time_ms, peak_kb, "Accepted");
+            Ui::test_metric(id, "AC", time_ms, peak_kb, "Accepted");
             return true;
         }
 
-        Ui::test_result_with_mem(id, "WA", time_ms, peak_kb, "Wrong Answer");
+        Ui::test_metric(id, "WA", time_ms, peak_kb, "Wrong Answer");
         Ui::test_diff(&result.stdout, expected);
         false
     }
@@ -472,7 +472,7 @@ impl Tester {
         let temp_actual = match TempOutputFile::create(actual_stdout) {
             Ok(file) => file,
             Err(error) => {
-                Ui::test_result_with_mem(id, "ERR", time_ms, peak_kb, "Checker Setup Failed");
+                Ui::test_metric(id, "ERR", time_ms, peak_kb, "Checker Setup Failed");
                 println!("  {}", error.to_string().red());
                 return false;
             }
@@ -499,14 +499,14 @@ impl Tester {
         ) {
             Ok(res) => res,
             Err(error) => {
-                Ui::test_result_with_mem(id, "ERR", time_ms, peak_kb, "Checker Execution Failed");
+                Ui::test_metric(id, "ERR", time_ms, peak_kb, "Checker Execution Failed");
                 println!("  {}", error.to_string().red());
                 return false;
             }
         };
 
         if !checker_result.timed_out && checker_result.status.success() {
-            Ui::test_result_with_mem(id, "AC", time_ms, peak_kb, "Accepted");
+            Ui::test_metric(id, "AC", time_ms, peak_kb, "Accepted");
             return true;
         }
 
@@ -515,7 +515,7 @@ impl Tester {
         } else {
             "Wrong Answer"
         };
-        Ui::test_result_with_mem(id, "WA", time_ms, peak_kb, desc);
+        Ui::test_metric(id, "WA", time_ms, peak_kb, desc);
         let trimmed_stderr = checker_result.stderr.trim();
         if !trimmed_stderr.is_empty() {
             println!("{}", trimmed_stderr.dimmed());
@@ -696,7 +696,7 @@ mod tests {
         )
         .expect("failed to write source");
 
-        let binary = ProjectLayout::from_source_file(&source).binary("problem");
+        let binary = ProjectLayout::from_source(&source).binary("problem");
         let limits = Tester::parse_problem_limits(&binary);
         assert_eq!(
             limits,

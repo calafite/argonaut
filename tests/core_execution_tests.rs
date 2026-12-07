@@ -86,7 +86,7 @@ fn build_with_single_test(
     let source_path = dir.join(format!("{stem}.cpp"));
     fs::write(&source_path, source).expect("failed to write C++ source");
 
-    let layout = ProjectLayout::from_source_file(&source_path);
+    let layout = ProjectLayout::from_source(&source_path);
     let tests_dir = layout.tests_dir(stem);
     fs::create_dir_all(&tests_dir).expect("failed to create test suite directory");
     let in_file = tests_dir.join("in_1.txt");
