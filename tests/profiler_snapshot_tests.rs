@@ -1,7 +1,7 @@
 use argonaut::cli::app::{Cli, Commands};
 use argonaut::config::settings::Configuration;
 use argonaut::core::profiler::{
-    MetricDirection, ProfileOptions, ProfileSnapshot, Profiler, classify_metric_delta,
+    MetricTrend, ProfileOptions, ProfileSnapshot, Profiler, classify_delta,
 };
 use argonaut::utils::paths::ProjectLayout;
 use clap::Parser;
@@ -117,66 +117,36 @@ fn save_and_load_snapshot_round_trips_json() {
     assert_eq!(loaded, snapshot);
 }
 
-/// Verifies `classify_metric_delta` distinguishes higher-is-better IPC metrics from lower-is-better metrics.
+/// Verifies `classify_delta` distinguishes higher-is-better IPC metrics from lower-is-better metrics.
 #[test]
 fn classify_metric_delta_handles_directions_and_neutral_threshold() {
+    assert_eq!(classify_delta("ipc", 0.15), MetricTrend::Improved);
+    assert_eq!(classify_delta("ipc", -0.15), MetricTrend::Regressed);
+    assert_eq!(classify_delta("mca_ipc", 0.05), MetricTrend::Improved);
     assert_eq!(
-        classify_metric_delta("ipc", 0.15),
-        MetricDirection::Improved
-    );
-    assert_eq!(
-        classify_metric_delta("ipc", -0.15),
-        MetricDirection::Regressed
-    );
-    assert_eq!(
-        classify_metric_delta("mca_ipc", 0.05),
-        MetricDirection::Improved
-    );
-    assert_eq!(
-        classify_metric_delta("mca_hot_loop_ipc", -0.05),
-        MetricDirection::Regressed
+        classify_delta("mca_hot_loop_ipc", -0.05),
+        MetricTrend::Regressed
     );
 
+    assert_eq!(classify_delta("cycles", -100.0), MetricTrend::Improved);
+    assert_eq!(classify_delta("cycles", 100.0), MetricTrend::Regressed);
+    assert_eq!(classify_delta("llc_miss_pct", -0.5), MetricTrend::Improved);
     assert_eq!(
-        classify_metric_delta("cycles", -100.0),
-        MetricDirection::Improved
+        classify_delta("mca_rthroughput", 0.25),
+        MetricTrend::Regressed
     );
-    assert_eq!(
-        classify_metric_delta("cycles", 100.0),
-        MetricDirection::Regressed
-    );
-    assert_eq!(
-        classify_metric_delta("llc_miss_pct", -0.5),
-        MetricDirection::Improved
-    );
-    assert_eq!(
-        classify_metric_delta("mca_rthroughput", 0.25),
-        MetricDirection::Regressed
-    );
-    assert_eq!(
-        classify_metric_delta("text_bytes", -256.0),
-        MetricDirection::Improved
-    );
-    assert_eq!(
-        classify_metric_delta("text_bytes", 256.0),
-        MetricDirection::Regressed
-    );
+    assert_eq!(classify_delta("text_bytes", -256.0), MetricTrend::Improved);
+    assert_eq!(classify_delta("text_bytes", 256.0), MetricTrend::Regressed);
 
+    assert_eq!(classify_delta("ipc", 1e-10), MetricTrend::Neutral);
+    assert_eq!(classify_delta("cycles", -1e-10), MetricTrend::Neutral);
     assert_eq!(
-        classify_metric_delta("ipc", 1e-10),
-        MetricDirection::Neutral
-    );
-    assert_eq!(
-        classify_metric_delta("cycles", -1e-10),
-        MetricDirection::Neutral
-    );
-    assert_eq!(
-        Profiler::classify_metric_delta("cycles", 0.0),
-        MetricDirection::Neutral
+        Profiler::classify_delta("cycles", 0.0),
+        MetricTrend::Neutral
     );
 }
 
-/// Verifies `Profiler::execute_profile_with_options` rejects invalid snapshot names cleanly.
+/// Verifies `Profiler::profile_with` rejects invalid snapshot names cleanly.
 #[test]
 fn execute_profile_with_options_rejects_invalid_snapshot_names() {
     let config = Configuration::default();
@@ -187,7 +157,7 @@ fn execute_profile_with_options_rejects_invalid_snapshot_names() {
         save: Some("../bad"),
         diff: None,
     };
-    let save_err = Profiler::execute_profile_with_options(bad_save, &config)
+    let save_err = Profiler::profile_with(bad_save, &config)
         .expect_err("invalid --save name must be rejected");
     assert!(
         save_err.to_string().contains("path separators"),
@@ -200,7 +170,7 @@ fn execute_profile_with_options_rejects_invalid_snapshot_names() {
         save: None,
         diff: Some("../bad"),
     };
-    let diff_err = Profiler::execute_profile_with_options(bad_diff, &config)
+    let diff_err = Profiler::profile_with(bad_diff, &config)
         .expect_err("invalid --diff name must be rejected");
     assert!(
         diff_err.to_string().contains("path separators"),
@@ -208,7 +178,7 @@ fn execute_profile_with_options_rejects_invalid_snapshot_names() {
     );
 }
 
-/// Verifies `Profiler::execute_profile_with_options` fails cleanly when the `--diff` baseline is missing.
+/// Verifies `Profiler::profile_with` fails cleanly when the `--diff` baseline is missing.
 #[test]
 fn execute_profile_with_options_rejects_missing_baseline_snapshot() {
     let workspace = TempWorkspace::new("argo_prof_missing_diff");
@@ -226,8 +196,8 @@ fn execute_profile_with_options_rejects_missing_baseline_snapshot() {
         diff: Some("nonexistent"),
     };
 
-    let err = Profiler::execute_profile_with_options(options, &config)
-        .expect_err("missing baseline snapshot must fail");
+    let err =
+        Profiler::profile_with(options, &config).expect_err("missing baseline snapshot must fail");
     let msg = err.to_string();
     assert!(
         msg.contains("nonexistent") && msg.contains("not found"),

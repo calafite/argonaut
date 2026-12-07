@@ -4,19 +4,17 @@ use crate::core::compiler::Compiler;
 use crate::core::runner::{ExecutionResult, Runner, RunnerFlags};
 use crate::core::tester::{TestOptions, Tester};
 use crate::utils::paths::ProjectLayout;
+use crate::utils::temp::TempDir;
 use crate::utils::ui::Ui;
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 /// Default wall-clock safety timeout in milliseconds for generator, brute, and checker runs.
-const AUXILIARY_TIMEOUT_MS: u64 = 10_000;
-
-/// Monotonic counter ensuring unique temporary scratch directories across worker threads.
-static NEXT_SCRATCH_ID: AtomicU64 = AtomicU64::new(0);
+const AUX_TIMEOUT_MS: u64 = 10_000;
 
 /// Configuration parameters governing a differential stress-testing run.
 #[derive(Debug, Clone)]
@@ -112,59 +110,39 @@ struct StressFailure {
 
 /// Per-worker temporary scratch file paths cleaned up automatically on drop.
 struct WorkerScratch {
-    /// Temporary directory housing this worker's scratch files.
-    dir: PathBuf,
+    /// RAII temporary directory housing this worker's scratch files.
+    _temp: TempDir,
     /// Empty stdin file passed to the generator process.
     empty_stdin: PathBuf,
     /// File storing the generated input for the active seed.
-    generated_input: PathBuf,
+    gen_input: PathBuf,
     /// Temporary file storing candidate output for custom checker verification.
-    checker_actual: PathBuf,
+    check_actual: PathBuf,
     /// Temporary file storing expected output for custom checker verification.
-    checker_expected: PathBuf,
+    check_expected: PathBuf,
 }
 
 impl WorkerScratch {
     /// Allocates a unique scratch directory and creates an empty stdin file for a worker thread.
-    fn new(worker_id: usize) -> Result<Self> {
-        let pid = std::process::id();
-        let base_dir = std::env::temp_dir();
-        loop {
-            let seq = NEXT_SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
-            let dir = base_dir.join(format!("argonaut_stress_{pid}_{worker_id}_{seq}"));
-            if dir.exists() {
-                continue;
-            }
-            fs::create_dir_all(&dir).with_context(|| {
-                format!(
-                    "Failed to create stress scratch directory: {}",
-                    dir.display()
-                )
-            })?;
+    fn new() -> Result<Self> {
+        let temp = TempDir::create("stress")?;
+        let dir = temp.path();
+        let empty_stdin = dir.join("empty.txt");
+        let write_err = || {
+            format!(
+                "Failed to create empty stdin scratch file: {}",
+                empty_stdin.display()
+            )
+        };
+        fs::write(&empty_stdin, "").with_context(write_err)?;
 
-            let empty_stdin = dir.join("empty.txt");
-            fs::write(&empty_stdin, "").with_context(|| {
-                format!(
-                    "Failed to create empty stdin scratch file: {}",
-                    empty_stdin.display()
-                )
-            })?;
-
-            return Ok(Self {
-                generated_input: dir.join("input.txt"),
-                checker_actual: dir.join("actual.txt"),
-                checker_expected: dir.join("expected.txt"),
-                empty_stdin,
-                dir,
-            });
-        }
-    }
-}
-
-impl Drop for WorkerScratch {
-    /// Removes the worker's temporary scratch directory tree when dropped.
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        Ok(Self {
+            gen_input: dir.join("input.txt"),
+            check_actual: dir.join("actual.txt"),
+            check_expected: dir.join("expected.txt"),
+            empty_stdin,
+            _temp: temp,
+        })
     }
 }
 
@@ -177,7 +155,7 @@ impl StressTester {
         stress_config: StressConfig,
         app_config: &Configuration,
     ) -> Result<StressOutcome> {
-        let executables = Self::prepare_executables(&stress_config, app_config)?;
+        let executables = Self::prepare_all(&stress_config, app_config)?;
         if stress_config.cases == 0 {
             return Ok(StressOutcome::Passed { cases: 0 });
         }
@@ -189,24 +167,16 @@ impl StressTester {
         let error_slot: Mutex<Option<anyhow::Error>> = Mutex::new(None);
 
         thread::scope(|scope| {
-            for worker_id in 0..worker_count {
-                let executables_ref = &executables;
+            for _ in 0..worker_count {
+                let exec_ref = &executables;
                 let config_ref = &stress_config;
-                let next_seed_ref = &next_seed;
-                let stop_flag_ref = &stop_flag;
-                let failure_ref = &failure_slot;
-                let error_ref = &error_slot;
+                let seed_ref = &next_seed;
+                let stop_ref = &stop_flag;
+                let fail_ref = &failure_slot;
+                let err_ref = &error_slot;
 
                 scope.spawn(move || {
-                    Self::run_worker(
-                        worker_id,
-                        executables_ref,
-                        config_ref,
-                        next_seed_ref,
-                        stop_flag_ref,
-                        failure_ref,
-                        error_ref,
-                    );
+                    Self::run_worker(exec_ref, config_ref, seed_ref, stop_ref, fail_ref, err_ref);
                 });
             }
         });
@@ -219,13 +189,13 @@ impl StressTester {
             return Err(err);
         }
 
-        let failure = match failure_slot.into_inner() {
+        let failure_opt = match failure_slot.into_inner() {
             Ok(slot) => slot,
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        let failure = match failure {
-            Some(f) => f,
+        let failure = match failure_opt {
+            Some(found) => found,
             None => {
                 return Ok(StressOutcome::Passed {
                     cases: stress_config.cases,
@@ -233,7 +203,7 @@ impl StressTester {
             }
         };
 
-        let saved_case_id = if stress_config.save {
+        let saved_id = if stress_config.save {
             let stem = executables
                 .solution
                 .path
@@ -257,7 +227,7 @@ impl StressTester {
             input: failure.input,
             expected: failure.expected,
             actual: failure.actual,
-            saved_case_id,
+            saved_case_id: saved_id,
         })
     }
 
@@ -286,14 +256,14 @@ impl StressTester {
                 input: _,
                 expected,
                 actual,
-                saved_case_id,
+                saved_case_id: saved_id,
             } => {
                 println!();
                 Ui::test_result(&format!("seed {seed}"), &verdict, 0.0, &detail);
                 if !expected.is_empty() || !actual.is_empty() {
                     Ui::test_diff(&actual, &expected);
                 }
-                if let Some(case_id) = saved_case_id {
+                if let Some(case_id) = saved_id {
                     Ui::ok(format!("Saved counterexample as test case {case_id}"));
                 }
                 anyhow::bail!("Stress test failed on seed {seed} ({verdict})")
@@ -302,15 +272,15 @@ impl StressTester {
     }
 
     /// Compiles or validates the solution, brute, generator, and optional checker executables.
-    fn prepare_executables(
+    fn prepare_all(
         stress_config: &StressConfig,
         app_config: &Configuration,
     ) -> Result<PreparedExecutables> {
-        let solution = Self::prepare_binary(&stress_config.solution, app_config)?;
-        let brute = Self::prepare_binary(&stress_config.brute, app_config)?;
-        let generator = Self::prepare_binary(&stress_config.generator, app_config)?;
+        let solution = Self::prepare_bin(&stress_config.solution, app_config)?;
+        let brute = Self::prepare_bin(&stress_config.brute, app_config)?;
+        let generator = Self::prepare_bin(&stress_config.generator, app_config)?;
         let checker = match stress_config.checker {
-            Some(ref path) => Some(Self::prepare_binary(path, app_config)?),
+            Some(ref path) => Some(Self::prepare_bin(path, app_config)?),
             None => None,
         };
 
@@ -323,7 +293,7 @@ impl StressTester {
     }
 
     /// Prepares a single source or binary path and inspects it for sanitizer instrumentation.
-    fn prepare_binary(path: &Path, app_config: &Configuration) -> Result<PreparedBinary> {
+    fn prepare_bin(path: &Path, app_config: &Configuration) -> Result<PreparedBinary> {
         let bin_path = Compiler::prepare_exec(path, app_config)?;
         let is_sanitizer = Runner::has_sanitizer(&bin_path);
         Ok(PreparedBinary {
@@ -334,7 +304,6 @@ impl StressTester {
 
     /// Executes stress seeds in a loop until all seeds finish or `stop_flag` is raised.
     fn run_worker(
-        worker_id: usize,
         executables: &PreparedExecutables,
         stress_config: &StressConfig,
         next_seed: &AtomicUsize,
@@ -342,8 +311,8 @@ impl StressTester {
         failure_slot: &Mutex<Option<StressFailure>>,
         error_slot: &Mutex<Option<anyhow::Error>>,
     ) {
-        let scratch = match WorkerScratch::new(worker_id) {
-            Ok(s) => s,
+        let scratch = match WorkerScratch::new() {
+            Ok(scratch) => scratch,
             Err(err) => {
                 Self::record_error(error_slot, stop_flag, err);
                 return;
@@ -360,7 +329,7 @@ impl StressTester {
             }
             let seed = idx + 1;
 
-            match Self::run_single_seed(seed, executables, stress_config, &scratch) {
+            match Self::run_seed(seed, executables, stress_config, &scratch) {
                 Ok(Some(failure)) => {
                     Self::record_failure(failure_slot, stop_flag, failure);
                     break;
@@ -375,13 +344,13 @@ impl StressTester {
     }
 
     /// Generates input for `seed`, executes brute and solution binaries, and evaluates correctness.
-    fn run_single_seed(
+    fn run_seed(
         seed: usize,
         executables: &PreparedExecutables,
         stress_config: &StressConfig,
         scratch: &WorkerScratch,
     ) -> Result<Option<StressFailure>> {
-        let gen_flags = Self::build_flags(&executables.generator, Some(AUXILIARY_TIMEOUT_MS), None);
+        let gen_flags = Self::build_flags(&executables.generator, Some(AUX_TIMEOUT_MS), None);
         let gen_args = [seed.to_string()];
         let gen_res = Runner::run_args(
             &executables.generator.path,
@@ -400,23 +369,21 @@ impl StressTester {
             );
         }
 
-        fs::write(&scratch.generated_input, &gen_res.stdout).with_context(|| {
+        let write_err = || {
             format!(
                 "Failed to write generated input for seed {seed} to {}",
-                scratch.generated_input.display()
+                scratch.gen_input.display()
             )
-        })?;
+        };
+        fs::write(&scratch.gen_input, &gen_res.stdout).with_context(write_err)?;
 
         let brute_timeout = stress_config
             .time_limit_ms
-            .unwrap_or(AUXILIARY_TIMEOUT_MS)
-            .max(AUXILIARY_TIMEOUT_MS);
+            .unwrap_or(AUX_TIMEOUT_MS)
+            .max(AUX_TIMEOUT_MS);
         let brute_flags = Self::build_flags(&executables.brute, Some(brute_timeout), None);
-        let brute_res = Runner::run_captured(
-            &executables.brute.path,
-            &scratch.generated_input,
-            brute_flags,
-        )?;
+        let brute_res =
+            Runner::run_captured(&executables.brute.path, &scratch.gen_input, brute_flags)?;
         if brute_res.timed_out {
             anyhow::bail!("Brute-force reference timed out on seed {seed}");
         }
@@ -433,13 +400,10 @@ impl StressTester {
             stress_config.time_limit_ms,
             stress_config.memory_limit_mb,
         );
-        let sol_res = Runner::run_captured(
-            &executables.solution.path,
-            &scratch.generated_input,
-            sol_flags,
-        )?;
+        let sol_res =
+            Runner::run_captured(&executables.solution.path, &scratch.gen_input, sol_flags)?;
 
-        if let Some(failure) = Self::classify_solution_failure(
+        if let Some(failure) = Self::check_solution(
             seed,
             &sol_res,
             &gen_res.stdout,
@@ -449,7 +413,7 @@ impl StressTester {
             return Ok(Some(failure));
         }
 
-        Self::compare_outputs(
+        Self::compare_out(
             seed,
             executables,
             stress_config,
@@ -461,12 +425,12 @@ impl StressTester {
     }
 
     /// Checks whether `sol_res` failed with `TLE`, `MLE`, or `RTE`.
-    fn classify_solution_failure(
+    fn check_solution(
         seed: usize,
         sol_res: &ExecutionResult,
         input: &str,
         expected: &str,
-        memory_limit_mb: Option<usize>,
+        mem_mb: Option<usize>,
     ) -> Option<StressFailure> {
         let time_ms = sol_res.time_nanos as f64 / 1_000_000.0;
         if sol_res.timed_out {
@@ -480,7 +444,7 @@ impl StressTester {
             });
         }
 
-        if Tester::is_mle(sol_res, memory_limit_mb) {
+        if Tester::is_mle(sol_res, mem_mb) {
             return Some(StressFailure {
                 seed,
                 verdict: "MLE".to_string(),
@@ -512,7 +476,7 @@ impl StressTester {
     }
 
     /// Compares solution output against expected output using a custom checker or token comparator.
-    fn compare_outputs(
+    fn compare_out(
         seed: usize,
         executables: &PreparedExecutables,
         stress_config: &StressConfig,
@@ -521,51 +485,64 @@ impl StressTester {
         expected: &str,
         actual: &str,
     ) -> Result<Option<StressFailure>> {
-        let checker = match executables.checker {
-            Some(ref chk) => chk,
-            None => {
-                let options = TestOptions {
-                    eps: stress_config.eps,
-                    ignore_case: stress_config.ignore_case,
-                    ..TestOptions::default()
-                };
-                if Tester::check_output(actual, expected, &options) {
-                    return Ok(None);
-                }
-                return Ok(Some(StressFailure {
-                    seed,
-                    verdict: "WA".to_string(),
-                    detail: "Output mismatch against brute-force reference".to_string(),
-                    input: input.to_string(),
-                    expected: expected.to_string(),
-                    actual: actual.to_string(),
-                }));
-            }
-        };
+        if let Some(ref checker) = executables.checker {
+            return Self::run_checker(seed, checker, scratch, input, expected, actual);
+        }
 
-        fs::write(&scratch.checker_actual, actual).with_context(|| {
+        let options = TestOptions {
+            eps: stress_config.eps,
+            ignore_case: stress_config.ignore_case,
+            ..TestOptions::default()
+        };
+        if Tester::check_output(actual, expected, &options) {
+            return Ok(None);
+        }
+
+        Ok(Some(StressFailure {
+            seed,
+            verdict: "WA".to_string(),
+            detail: "Output mismatch against brute-force reference".to_string(),
+            input: input.to_string(),
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+        }))
+    }
+
+    /// Invokes a custom checker executable with `<in> <actual> <expected>` and classifies `WA` if failed.
+    fn run_checker(
+        seed: usize,
+        checker: &PreparedBinary,
+        scratch: &WorkerScratch,
+        input: &str,
+        expected: &str,
+        actual: &str,
+    ) -> Result<Option<StressFailure>> {
+        let actual_err = || {
             format!(
                 "Failed to write checker actual output to {}",
-                scratch.checker_actual.display()
+                scratch.check_actual.display()
             )
-        })?;
-        fs::write(&scratch.checker_expected, expected).with_context(|| {
+        };
+        fs::write(&scratch.check_actual, actual).with_context(actual_err)?;
+
+        let expected_err = || {
             format!(
                 "Failed to write checker expected output to {}",
-                scratch.checker_expected.display()
+                scratch.check_expected.display()
             )
-        })?;
+        };
+        fs::write(&scratch.check_expected, expected).with_context(expected_err)?;
 
         let checker_args = [
-            scratch.generated_input.to_string_lossy().into_owned(),
-            scratch.checker_actual.to_string_lossy().into_owned(),
-            scratch.checker_expected.to_string_lossy().into_owned(),
+            scratch.gen_input.to_string_lossy().into_owned(),
+            scratch.check_actual.to_string_lossy().into_owned(),
+            scratch.check_expected.to_string_lossy().into_owned(),
         ];
-        let checker_flags = Self::build_flags(checker, Some(AUXILIARY_TIMEOUT_MS), None);
+        let checker_flags = Self::build_flags(checker, Some(AUX_TIMEOUT_MS), None);
         let checker_res = Runner::run_args(
             &checker.path,
             &checker_args,
-            &scratch.generated_input,
+            &scratch.gen_input,
             checker_flags,
         )?;
 
@@ -631,12 +608,12 @@ impl StressTester {
     /// Builds `RunnerFlags` tuned for `binary` sanitizer support and optional resource limits.
     fn build_flags(
         binary: &PreparedBinary,
-        time_limit_ms: Option<u64>,
-        memory_limit_mb: Option<usize>,
+        time_ms: Option<u64>,
+        mem_mb: Option<usize>,
     ) -> RunnerFlags {
         RunnerFlags {
-            time_limit_ms,
-            memory_limit_mb,
+            time_limit_ms: time_ms,
+            memory_limit_mb: mem_mb,
             allow_threads: binary.is_sanitizer,
             skip_rlimit_as: binary.is_sanitizer,
             quiet_meta: true,

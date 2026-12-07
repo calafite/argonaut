@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 pub struct Scaffold;
 
 impl Scaffold {
+    /// Empty header string used when scaffolding without parsed problem metadata.
     const EMPTY: &str = "";
 
     /// Validates that a problem or workspace name is safe for directory and file creation.
@@ -77,19 +78,19 @@ impl Scaffold {
         config: &Configuration,
     ) -> Result<bool> {
         let current = std::env::current_dir().context("Failed to determine current directory")?;
-        Self::from_parsed_in_dir(&current, name, payload, config)
+        Self::parsed_dir(&current, name, payload, config)
     }
 
     /// Scaffolds a parsed problem workspace inside `<base_dir>/<name>/<name>.cpp` and returns
     /// `true` if a new `.cpp` file was written.
-    pub fn from_parsed_in_dir(
+    pub fn parsed_dir(
         base_dir: &Path,
         name: &str,
         payload: &ProblemPayload,
         config: &Configuration,
     ) -> Result<bool> {
         Self::validate_name(name)?;
-        let target = Self::prepare_target_in_dir(base_dir, name)?;
+        let target = Self::target_dir(base_dir, name)?;
         if target.exists() {
             Ui::warn(format!(
                 "Existing source file preserved at {} (not overwritten)",
@@ -112,17 +113,17 @@ impl Scaffold {
     /// Creates the `<cwd>/<name>` workspace directory and returns `<cwd>/<name>/<name>.cpp`.
     fn prepare_target(name: &str) -> Result<PathBuf> {
         let current = std::env::current_dir().context("Failed to determine current directory")?;
-        Self::prepare_target_in_dir(&current, name)
+        Self::target_dir(&current, name)
     }
 
     /// Creates the `<base_dir>/<name>` workspace directory and returns
     /// `<base_dir>/<name>/<name>.cpp`.
-    fn prepare_target_in_dir(base_dir: &Path, name: &str) -> Result<PathBuf> {
+    fn target_dir(base_dir: &Path, name: &str) -> Result<PathBuf> {
         let directory = base_dir.join(name);
 
         if !directory.exists() {
-            let closure = || format!("Failed to create directory layout: {}", directory.display());
-            fs::create_dir_all(&directory).with_context(closure)?;
+            let dir_err = || format!("Failed to create directory layout: {}", directory.display());
+            fs::create_dir_all(&directory).with_context(dir_err)?;
         }
 
         let result = directory.join(name).with_extension("cpp");
@@ -136,8 +137,8 @@ impl Scaffold {
 
         if let Some(ref path) = template {
             if path.exists() {
-                let closure = || format!("Failed to read template from: {}", path.display());
-                let data = fs::read_to_string(path).with_context(closure)?;
+                let read_err = || format!("Failed to read template from: {}", path.display());
+                let data = fs::read_to_string(path).with_context(read_err)?;
                 content.push_str(&data);
                 used_template = true;
             } else {
@@ -153,8 +154,8 @@ impl Scaffold {
             }
         }
 
-        let closure = || format!("Failed to write source file: {}", target.display());
-        fs::write(target, content).with_context(closure)?;
+        let write_err = || format!("Failed to write source file: {}", target.display());
+        fs::write(target, content).with_context(write_err)?;
 
         if used_template {
             Ui::ok(format!("created {} (from template)", target.display()));
@@ -171,6 +172,6 @@ impl Scaffold {
             .scaffold
             .template_path
             .as_ref()
-            .map(|ts| PathUtilities::expand_path(ts))
+            .map(|path| PathUtilities::expand_path(path))
     }
 }

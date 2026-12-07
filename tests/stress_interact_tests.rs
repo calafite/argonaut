@@ -201,7 +201,7 @@ fn stress_detects_bug_and_saves_counterexample() {
     assert_eq!(saved_out.trim(), "3");
 }
 
-/// Verifies `Interactor::run_interaction` classifies `Accepted`, `WrongAnswer`, and `TimeLimitExceeded`.
+/// Verifies `Interactor::run_interact` classifies `Accepted`, `WrongAnswer`, and `TimeLimitExceeded`.
 #[test]
 fn interact_covers_ac_wa_and_tle() {
     let workspace = TempWorkspace::new("argo_interact");
@@ -256,7 +256,7 @@ fn interact_covers_ac_wa_and_tle() {
         ),
     );
 
-    let ac_outcome = Interactor::run_interaction(
+    let ac_outcome = Interactor::run_interact(
         InteractConfig {
             solution: ac_sol,
             interactor: interactor.clone(),
@@ -285,7 +285,7 @@ fn interact_covers_ac_wa_and_tle() {
         ),
     );
 
-    let wa_outcome = Interactor::run_interaction(
+    let wa_outcome = Interactor::run_interact(
         InteractConfig {
             solution: wa_sol,
             interactor: interactor.clone(),
@@ -311,7 +311,7 @@ fn interact_covers_ac_wa_and_tle() {
     );
 
     let started = Instant::now();
-    let tle_outcome = Interactor::run_interaction(
+    let tle_outcome = Interactor::run_interact(
         InteractConfig {
             solution: tle_sol,
             interactor,

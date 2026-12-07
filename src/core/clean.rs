@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Name of the Argonaut local cache directory.
-const CACHE_DIR_NAME: &str = ".argo";
+const CACHE_DIR: &str = ".argo";
 
 /// Directory names skipped during recursive cache discovery.
 const SKIPPED_DIRS: [&str; 2] = [".git", "target"];
@@ -45,9 +45,9 @@ impl Cleaner {
         for cache_dir in caches {
             summary.caches_visited += 1;
             if options.all {
-                Self::clean_entire_cache(&cache_dir, options.dry_run, &mut summary)?;
+                Self::clean_all(&cache_dir, options.dry_run, &mut summary)?;
             } else {
-                Self::clean_build_artifacts(&cache_dir, options.dry_run, &mut summary)?;
+                Self::clean_build(&cache_dir, options.dry_run, &mut summary)?;
             }
         }
 
@@ -80,7 +80,7 @@ impl Cleaner {
         if all {
             Ui::meta("Dirs", summary.dirs_removed);
         }
-        Ui::meta("Size", Self::format_bytes(summary.bytes_freed));
+        Ui::meta("Size", Ui::format_bytes(summary.bytes_freed));
 
         if dry_run {
             Ui::info("Dry run only; no files or directories were removed.");
@@ -102,28 +102,31 @@ impl Cleaner {
 
         if recursive {
             Self::walk_recursive(root, &mut caches)?;
-        } else {
-            let root_cache = root.join(CACHE_DIR_NAME);
-            if root_cache.is_dir() {
-                caches.push(root_cache);
+            caches.sort();
+            return Ok(caches);
+        }
+
+        let root_cache = root.join(CACHE_DIR);
+        if root_cache.is_dir() {
+            caches.push(root_cache);
+        }
+
+        let read_err = || format!("Failed to read directory {}", root.display());
+        let entries = fs::read_dir(root).with_context(read_err)?;
+        for entry in entries {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if !file_type.is_dir() {
+                continue;
             }
-            for entry in fs::read_dir(root)
-                .with_context(|| format!("Failed to read directory {}", root.display()))?
-            {
-                let entry = entry?;
-                let file_type = entry.file_type()?;
-                if !file_type.is_dir() {
-                    continue;
-                }
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if name_str == CACHE_DIR_NAME || SKIPPED_DIRS.contains(&name_str.as_ref()) {
-                    continue;
-                }
-                let child_cache = entry.path().join(CACHE_DIR_NAME);
-                if child_cache.is_dir() {
-                    caches.push(child_cache);
-                }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == CACHE_DIR || SKIPPED_DIRS.contains(&name_str.as_ref()) {
+                continue;
+            }
+            let child_cache = entry.path().join(CACHE_DIR);
+            if child_cache.is_dir() {
+                caches.push(child_cache);
             }
         }
 
@@ -133,9 +136,9 @@ impl Cleaner {
 
     /// Recursively traverses `dir` to locate `.argo` caches while skipping `.git` and `target`.
     fn walk_recursive(dir: &Path, caches: &mut Vec<PathBuf>) -> Result<()> {
-        for entry in fs::read_dir(dir)
-            .with_context(|| format!("Failed to read directory {}", dir.display()))?
-        {
+        let read_err = || format!("Failed to read directory {}", dir.display());
+        let entries = fs::read_dir(dir).with_context(read_err)?;
+        for entry in entries {
             let entry = entry?;
             let file_type = entry.file_type()?;
             if !file_type.is_dir() {
@@ -143,7 +146,7 @@ impl Cleaner {
             }
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str == CACHE_DIR_NAME {
+            if name_str == CACHE_DIR {
                 caches.push(entry.path());
                 continue;
             }
@@ -156,16 +159,11 @@ impl Cleaner {
     }
 
     /// Measures and optionally deletes an entire `.argo` cache directory.
-    fn clean_entire_cache(
-        cache_dir: &Path,
-        dry_run: bool,
-        summary: &mut CleanSummary,
-    ) -> Result<()> {
+    fn clean_all(cache_dir: &Path, dry_run: bool, summary: &mut CleanSummary) -> Result<()> {
         let (files, dirs, bytes) = Self::measure_tree(cache_dir)?;
         if !dry_run {
-            fs::remove_dir_all(cache_dir).with_context(|| {
-                format!("Failed to remove cache directory {}", cache_dir.display())
-            })?;
+            let rm_err = || format!("Failed to remove cache directory {}", cache_dir.display());
+            fs::remove_dir_all(cache_dir).with_context(rm_err)?;
         }
         summary.files_removed += files;
         summary.dirs_removed += dirs;
@@ -174,14 +172,10 @@ impl Cleaner {
     }
 
     /// Removes only regenerable build files inside `cache_dir`, preserving `tests/` and `profiles/`.
-    fn clean_build_artifacts(
-        cache_dir: &Path,
-        dry_run: bool,
-        summary: &mut CleanSummary,
-    ) -> Result<()> {
-        for entry in fs::read_dir(cache_dir)
-            .with_context(|| format!("Failed to read cache directory {}", cache_dir.display()))?
-        {
+    fn clean_build(cache_dir: &Path, dry_run: bool, summary: &mut CleanSummary) -> Result<()> {
+        let read_err = || format!("Failed to read cache directory {}", cache_dir.display());
+        let entries = fs::read_dir(cache_dir).with_context(read_err)?;
+        for entry in entries {
             let entry = entry?;
             let file_type = entry.file_type()?;
             if file_type.is_dir() {
@@ -189,14 +183,14 @@ impl Cleaner {
             }
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if !Self::is_regenerable_artifact(&name_str) {
+            if !Self::is_artifact(&name_str) {
                 continue;
             }
-            let size = Self::entry_byte_size(&entry.path());
+            let size = Self::entry_size(&entry.path());
             if !dry_run {
-                fs::remove_file(entry.path()).with_context(|| {
-                    format!("Failed to remove artifact {}", entry.path().display())
-                })?;
+                let path = entry.path();
+                let rm_err = || format!("Failed to remove artifact {}", path.display());
+                fs::remove_file(&path).with_context(rm_err)?;
             }
             summary.files_removed += 1;
             summary.bytes_freed += size;
@@ -205,7 +199,7 @@ impl Cleaner {
     }
 
     /// Returns `true` when `file_name` matches a regenerable build or helper artifact in `.argo`.
-    fn is_regenerable_artifact(file_name: &str) -> bool {
+    fn is_artifact(file_name: &str) -> bool {
         file_name.ends_with(".out")
             || file_name.ends_with(".errors")
             || file_name.ends_with(".meta.json")
@@ -220,9 +214,9 @@ impl Cleaner {
         let mut dirs = 1usize;
         let mut bytes = 0u64;
 
-        for entry in fs::read_dir(dir)
-            .with_context(|| format!("Failed to read directory {}", dir.display()))?
-        {
+        let read_err = || format!("Failed to read directory {}", dir.display());
+        let entries = fs::read_dir(dir).with_context(read_err)?;
+        for entry in entries {
             let entry = entry?;
             let file_type = entry.file_type()?;
             if file_type.is_dir() {
@@ -232,7 +226,7 @@ impl Cleaner {
                 bytes += sub_bytes;
             } else {
                 files += 1;
-                bytes += Self::entry_byte_size(&entry.path());
+                bytes += Self::entry_size(&entry.path());
             }
         }
 
@@ -240,24 +234,10 @@ impl Cleaner {
     }
 
     /// Returns the byte length of `path` using symlink metadata without following links.
-    fn entry_byte_size(path: &Path) -> u64 {
+    fn entry_size(path: &Path) -> u64 {
         match fs::symlink_metadata(path) {
             Ok(meta) => meta.len(),
             Err(_) => 0,
-        }
-    }
-
-    /// Formats a byte count into a human-readable `B`, `KB`, or `MB` string.
-    fn format_bytes(bytes: u64) -> String {
-        const KB: u64 = 1024;
-        const MB: u64 = 1024 * 1024;
-
-        if bytes >= MB {
-            format!("{:.2} MB", bytes as f64 / MB as f64)
-        } else if bytes >= KB {
-            format!("{:.2} KB", bytes as f64 / KB as f64)
-        } else {
-            format!("{} B", bytes)
         }
     }
 }

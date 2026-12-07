@@ -367,7 +367,7 @@ impl Compiler {
             is_asm,
         );
 
-        if args.pch && !is_asm && PchManager::uses_bits_stdc(&args.file) {
+        if args.pch && !is_asm && PchManager::uses_bits(&args.file) {
             let sanitizers = args.debug && Self::has_sanitizers(&args.compiler_cmd);
             if let Some(pch_flags) = PchManager::prepare(args, sanitizers, None) {
                 command.args(pch_flags);

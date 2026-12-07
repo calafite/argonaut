@@ -600,7 +600,7 @@ impl ProfileArgs {
             save: self.save.as_deref(),
             diff: self.diff.as_deref(),
         };
-        Profiler::execute_profile_with_options(options, config)
+        Profiler::profile_with(options, config)
     }
 }
 
