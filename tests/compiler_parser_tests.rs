@@ -300,7 +300,7 @@ fn build_metadata_round_trip_and_binary_staleness() {
     );
 }
 
-/// Verifies `ProblemListener::sanitize_name` and `ProblemListener::generate_short_name` across
+/// Verifies `ProblemListener::sanitize_name` and `ProblemListener::short_name` across
 /// punctuation runs, empty/punctuation-only fallback, and supported competitive programming URLs.
 #[test]
 fn problem_listener_sanitizes_names_and_extracts_short_names() {
@@ -312,27 +312,27 @@ fn problem_listener_sanitizes_names_and_extracts_short_names() {
     );
 
     assert_eq!(
-        ProblemListener::generate_short_name("https://codeforces.com/contest/1999/problem/A"),
+        ProblemListener::short_name("https://codeforces.com/contest/1999/problem/A"),
         Some("1999A".to_string())
     );
     assert_eq!(
-        ProblemListener::generate_short_name("https://codeforces.com/problemset/problem/1999/B"),
+        ProblemListener::short_name("https://codeforces.com/problemset/problem/1999/B"),
         Some("1999B".to_string())
     );
     assert_eq!(
-        ProblemListener::generate_short_name("https://atcoder.jp/contests/abc350/tasks/abc350_a"),
+        ProblemListener::short_name("https://atcoder.jp/contests/abc350/tasks/abc350_a"),
         Some("abc350_a".to_string())
     );
     assert_eq!(
-        ProblemListener::generate_short_name("https://cses.fi/problemset/task/1068"),
+        ProblemListener::short_name("https://cses.fi/problemset/task/1068"),
         Some("1068".to_string())
     );
     assert_eq!(
-        ProblemListener::generate_short_name("https://open.kattis.com/problems/hello"),
+        ProblemListener::short_name("https://open.kattis.com/problems/hello"),
         Some("hello".to_string())
     );
     assert_eq!(
-        ProblemListener::generate_short_name("https://example.org/unknown/123"),
+        ProblemListener::short_name("https://example.org/unknown/123"),
         None
     );
 }

@@ -44,16 +44,13 @@ impl ProblemListener {
             short_override,
             ..ListenOptions::default()
         };
-        Self::execute_listen_with_options(options, config)
+        Self::listen_with(options, config)
     }
 
     /// Prints the listener banner and starts the Competitive Companion HTTP server with `options`.
-    pub fn execute_listen_with_options(
-        options: ListenOptions,
-        config: &Configuration,
-    ) -> Result<()> {
+    pub fn listen_with(options: ListenOptions, config: &Configuration) -> Result<()> {
         Ui::section("Problem Parser Server");
-        Self::start_with_options(options, config)
+        Self::start_with(options, config)
     }
 
     /// Binds to `127.0.0.1:<port>` and processes incoming problem payloads in a loop.
@@ -67,18 +64,19 @@ impl ProblemListener {
     }
 
     /// Binds to `127.0.0.1:<options.port>` and processes incoming payloads honoring `options`.
-    pub fn start_with_options(options: ListenOptions, config: &Configuration) -> Result<()> {
+    pub fn start_with(options: ListenOptions, config: &Configuration) -> Result<()> {
         let use_short = options.short_override || config.scaffold.short_name;
         Self::start_inner(options, use_short, config)
     }
 
     /// Runs the HTTP accept loop with resolved `use_short`, batch grouping, and auto-exit rules.
     fn start_inner(options: ListenOptions, use_short: bool, config: &Configuration) -> Result<()> {
-        let server = Server::http(format!("127.0.0.1:{}", options.port)).map_err(|e| {
+        let addr = format!("127.0.0.1:{}", options.port);
+        let server = Server::http(&addr).map_err(|err| {
             anyhow::anyhow!(
                 "Failed to start HTTP listener on port {}: {}",
                 options.port,
-                e
+                err
             )
         })?;
 
@@ -96,8 +94,8 @@ impl ProblemListener {
                     break;
                 }
                 Ok(false) => {}
-                Err(e) => {
-                    Ui::warn(format!("Parser request error: {:#}", e));
+                Err(err) => {
+                    Ui::warn(format!("Parser request error: {:#}", err));
                 }
             }
         }
@@ -133,7 +131,7 @@ impl ProblemListener {
             );
         }
 
-        match Self::parse_and_process(&mut request, use_short, options, batch_counts, config) {
+        match Self::read_payload(&mut request, use_short, options, batch_counts, config) {
             Ok(should_exit) => {
                 let response = Response::from_string("OK").with_status_code(200);
                 let _ = request.respond(response);
@@ -145,17 +143,17 @@ impl ProblemListener {
 
                 anyhow::bail!("Payload size ({} bytes) exceeds safety limit", size);
             }
-            Err(RequestError::BadRequest(e)) => {
-                let response =
-                    Response::from_string(format!("Bad Request: {:#}", e)).with_status_code(400);
+            Err(RequestError::BadRequest(err)) => {
+                let body = format!("Bad Request: {:#}", err);
+                let response = Response::from_string(body).with_status_code(400);
                 let _ = request.respond(response);
-                Err(e)
+                Err(err)
             }
         }
     }
 
     /// Reads the bounded request body stream, deserializes JSON, and scaffolds the problem.
-    fn parse_and_process(
+    fn read_payload(
         request: &mut tiny_http::Request,
         use_short: bool,
         options: ListenOptions,
@@ -163,9 +161,10 @@ impl ProblemListener {
         config: &Configuration,
     ) -> std::result::Result<bool, RequestError> {
         let mut body = Vec::new();
+        let limit = (MAX_PAYLOAD_SIZE as u64) + 1;
         request
             .as_reader()
-            .take((MAX_PAYLOAD_SIZE as u64) + 1)
+            .take(limit)
             .read_to_end(&mut body)
             .context("Failed to read HTTP request body stream")
             .map_err(RequestError::BadRequest)?;
@@ -192,7 +191,7 @@ impl ProblemListener {
         config: &Configuration,
     ) -> Result<bool> {
         let (target_name, should_lowercase) = if use_short {
-            match Self::generate_short_name(&payload.url) {
+            match Self::short_name(&payload.url) {
                 Some(short) => (short, false),
                 None => (payload.name.clone(), true),
             }
@@ -201,14 +200,14 @@ impl ProblemListener {
         };
 
         let sanitized_name = Self::sanitize_name(&target_name, should_lowercase);
-        let next_batch_count = payload
+        let batch_count = payload
             .batch
             .as_ref()
             .map(|batch| batch_counts.get(&batch.id).copied().unwrap_or(0) + 1);
 
         Ui::section("Problem Received");
         if let Some(ref batch) = payload.batch {
-            let count = next_batch_count.unwrap_or(1);
+            let count = batch_count.unwrap_or(1);
             Ui::meta("batch", format!("[{}/{}]", count, batch.size));
         }
         if target_name != payload.name {
@@ -217,10 +216,8 @@ impl ProblemListener {
             Ui::meta("name", &payload.name);
         }
         Ui::meta("group", &payload.group);
-        Ui::meta(
-            "limits",
-            format!("{} ms / {} MB", payload.time_limit, payload.memory_limit),
-        );
+        let limits = format!("{} ms / {} MB", payload.time_limit, payload.memory_limit);
+        Ui::meta("limits", limits);
 
         let cwd = std::env::current_dir().context("Failed to determine current directory")?;
         let base_dir = match (&payload.batch, options.group_batch) {
@@ -237,15 +234,16 @@ impl ProblemListener {
         Tester::save_dir(&base_dir, &sanitized_name, &payload.tests)?;
 
         Ui::ok(format!("Saved {} test cases", payload.tests.len()));
+        let test_cmd = format!("argo test {}", sanitized_name).cyan().bold();
         println!(
             "\n  {} Run {} to test against the cases.",
             "󰄘".green(),
-            format!("argo test {}", sanitized_name).cyan().bold()
+            test_cmd
         );
 
         let batch_complete = match payload.batch {
             Some(batch) => {
-                let count = next_batch_count.unwrap_or(1);
+                let count = batch_count.unwrap_or(1);
                 batch_counts.insert(batch.id, count);
                 options.exit_after_batch && batch.size > 0 && count >= batch.size
             }
@@ -286,17 +284,17 @@ impl ProblemListener {
     }
 
     /// Extracts a compact contest/problem code from supported online judge URLs.
-    pub fn generate_short_name(url: &str) -> Option<String> {
-        let url_without_query = url.split(['?', '#']).next().unwrap_or(url);
-        let url_lower = url_without_query.to_lowercase();
+    pub fn short_name(url: &str) -> Option<String> {
+        let clean_url = url.split(['?', '#']).next().unwrap_or(url);
+        let url_lower = clean_url.to_lowercase();
 
-        let split_url = url_without_query.split('/');
-        let filtered_parts = split_url.filter(|s| !s.is_empty());
+        let split_url = clean_url.split('/');
+        let filtered_parts = split_url.filter(|part| !part.is_empty());
         let parts: Vec<&str> = filtered_parts.collect();
 
         let get_after = |keyword: &str, offset: usize| {
-            let position = parts.iter().position(|&p| p == keyword);
-            position.and_then(|i| parts.get(i + offset).copied())
+            let position = parts.iter().position(|&part| part == keyword);
+            position.and_then(|idx| parts.get(idx + offset).copied())
         };
 
         if url_lower.contains("codeforces.") {
@@ -333,11 +331,11 @@ impl ProblemListener {
         for (domain, keyword, uppercase) in domain_rules {
             if url_lower.contains(domain) {
                 let target_part = get_after(keyword, 1);
-                return target_part.map(|s| {
+                return target_part.map(|part| {
                     if uppercase {
-                        s.to_uppercase()
+                        part.to_uppercase()
                     } else {
-                        s.to_lowercase()
+                        part.to_lowercase()
                     }
                 });
             }
