@@ -1,49 +1,13 @@
+mod common;
+
 use argonaut::config::settings::Configuration;
 use argonaut::core::interact::{InteractConfig, InteractVerdict, Interactor};
 use argonaut::core::stress::{StressConfig, StressOutcome, StressTester};
 use argonaut::utils::paths::ProjectLayout;
+use common::TempWorkspace;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-
-/// Monotonic counter ensuring unique temporary workspace paths across concurrent tests.
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory created under `std::env::temp_dir()` and removed on drop.
-struct TempWorkspace {
-    /// Filesystem path of the temporary workspace directory.
-    path: PathBuf,
-}
-
-impl TempWorkspace {
-    /// Creates a uniquely named temporary workspace directory prefixed with `prefix`.
-    fn new(prefix: &str) -> Self {
-        let pid = std::process::id();
-        loop {
-            let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let candidate = std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}"));
-            if !candidate.exists() {
-                fs::create_dir_all(&candidate).expect("failed to create temporary test workspace");
-                return Self { path: candidate };
-            }
-        }
-    }
-
-    /// Writes `contents` to `<workspace>/<filename>` and returns the resulting path.
-    fn write_source(&self, filename: &str, contents: &str) -> PathBuf {
-        let file_path = self.path.join(filename);
-        fs::write(&file_path, contents).expect("failed to write C++ source fixture");
-        file_path
-    }
-}
-
-impl Drop for TempWorkspace {
-    /// Recursively removes the temporary workspace directory on scope exit.
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 /// Returns the `.argo/tests/<stem>` directory path for a source file in a workspace.
 fn tests_dir_for_source(source: &Path) -> PathBuf {
