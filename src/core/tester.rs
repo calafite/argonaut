@@ -127,10 +127,10 @@ impl Tester {
         options: TestOptions,
         config: &Configuration,
     ) -> Result<()> {
-        let (mut binary, display) = Compiler::resolve_test_target(target)?;
+        let (mut binary, display) = Compiler::resolve_target(target)?;
         Ui::section("Running Tests");
         Ui::meta("target", display);
-        if let Some(source_path) = Compiler::is_binary_stale(&binary) {
+        if let Some(source_path) = Compiler::stale_source(&binary) {
             if options.rebuild {
                 binary = Self::rebuild_stale_binary(&binary, &source_path, config)?;
                 Ui::ok("rebuilt stale binary");
@@ -156,7 +156,7 @@ impl Tester {
         source_path: &Path,
         config: &Configuration,
     ) -> Result<PathBuf> {
-        let args = match Compiler::read_build_meta(binary) {
+        let args = match Compiler::read_meta(binary) {
             Some(meta) => BuildArguments::new()
                 .file(source_path)
                 .includes(&meta.include_dirs)
@@ -603,7 +603,7 @@ impl Tester {
             Some(s) => s.to_string_lossy(),
             None => return ProblemLimits::default(),
         };
-        let source_file = match Compiler::read_build_meta(binary) {
+        let source_file = match Compiler::read_meta(binary) {
             Some(meta) => meta.source_path,
             None => ProjectLayout::from_binary(binary).source_file(&stem),
         };

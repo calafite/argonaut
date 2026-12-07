@@ -226,7 +226,7 @@ impl CaseManager {
 
     /// Resolves `target` to its binary and returns the associated `.argo/tests/<stem>` path and display label.
     fn resolve_tests_dir(target: Option<&str>) -> Result<(PathBuf, String)> {
-        let (binary, display) = Compiler::resolve_test_target(target)?;
+        let (binary, display) = Compiler::resolve_target(target)?;
         let stem = binary.file_stem().unwrap_or_default().to_string_lossy();
         let layout = ProjectLayout::from_binary(&binary);
         Ok((layout.tests_dir(&stem), display))

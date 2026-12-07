@@ -76,7 +76,7 @@ impl ProfileBuildContext {
 
     /// Resolves build context directly from `binary` metadata, falling back to C++20 defaults.
     fn from_binary(binary: &Path) -> Self {
-        match Compiler::read_build_meta(binary) {
+        match Compiler::read_meta(binary) {
             Some(meta) => Self {
                 std_version: meta.std_version,
                 mode: meta.mode,
@@ -202,7 +202,7 @@ impl Profiler {
     ) -> Result<()> {
         Self::validate_snapshot_options(&options)?;
 
-        let (binary, display) = Compiler::resolve_test_target(options.target)?;
+        let (binary, display) = Compiler::resolve_target(options.target)?;
         let stem = binary
             .file_stem()
             .unwrap_or_default()
@@ -218,7 +218,7 @@ impl Profiler {
         Ui::section("Profiler Configuration");
         Ui::meta("target", display);
 
-        let build_meta = Compiler::read_build_meta(&binary);
+        let build_meta = Compiler::read_meta(&binary);
         Self::warn_if_instrumented(&binary, build_meta.as_ref());
 
         let source_file = match &build_meta {

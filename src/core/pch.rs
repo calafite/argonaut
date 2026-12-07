@@ -33,7 +33,7 @@ impl PchManager {
 
     /// Executes `<compiler> --version` and returns its trimmed first line, falling back to `compiler_cmd`.
     pub fn compiler_version_line(compiler_cmd: &str) -> String {
-        let mut command = match Compiler::compiler_command(compiler_cmd) {
+        let mut command = match Compiler::compiler_cmd(compiler_cmd) {
             Ok(command) => command,
             Err(_) => return compiler_cmd.to_string(),
         };
@@ -235,7 +235,7 @@ impl PchManager {
         tmp: &Path,
         target: &Path,
     ) -> bool {
-        let mut command = match Compiler::compiler_command(&args.compiler_cmd) {
+        let mut command = match Compiler::compiler_cmd(&args.compiler_cmd) {
             Ok(command) => command,
             Err(err) => {
                 Ui::warn(format!(
@@ -246,7 +246,7 @@ impl PchManager {
             }
         };
 
-        Compiler::apply_build_flags(
+        Compiler::apply_flags(
             &mut command,
             args.std_version,
             &args.mode,
