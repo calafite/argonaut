@@ -1,5 +1,7 @@
 /// Comment stripping utility for C and C++ source files.
 pub mod comment;
+/// Shared C++ lexical helpers for raw strings, identifiers, and numeric literal state.
+pub mod lexer;
 /// Preprocessor `LOCAL` guard stripping utility for C and C++ source files.
 pub mod local_strip;
 /// C++ token-based minifier and macro compressor.
@@ -12,13 +14,12 @@ pub mod strategies;
 use crate::config::settings::Configuration;
 use crate::utils::clipboard::Clipboard;
 use crate::utils::paths::PathUtilities;
+use crate::utils::temp::TempFile;
 use crate::utils::ui::Ui;
 use anyhow::{Context, Result};
 use local_strip::LocalStripper;
 use resolver::Resolver;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use strategies::{BundleStrategy, topological::TopologicalInliner, tree_sitter::TreeSitterShaker};
 
 /// Unix newline character.
@@ -50,47 +51,6 @@ pub enum BundleStrategyKind {
     TreeSitter,
     /// Depth-first topological header inlining without AST dead-code elimination.
     Topological,
-}
-
-/// RAII guard that deletes a temporary verification `.cpp` file on scope exit.
-struct TempBundleFile {
-    /// Filesystem path of the temporary verification file.
-    path: PathBuf,
-}
-
-impl TempBundleFile {
-    /// Creates a unique temporary `.cpp` file in `std::env::temp_dir()` containing `source`.
-    fn create(source: &str) -> Result<Self> {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let temp_dir = std::env::temp_dir();
-        let pid = std::process::id();
-
-        loop {
-            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let path = temp_dir.join(format!("argo_bundle_verify_{pid}_{seq}.cpp"));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    let guard = Self { path };
-                    file.write_all(source.as_bytes())?;
-                    file.flush()?;
-                    return Ok(guard);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(err.into()),
-            }
-        }
-    }
-}
-
-impl Drop for TempBundleFile {
-    /// Removes the temporary file when the guard is dropped.
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
 }
 
 /// Options customizing header bundling, local-guard stripping, minification, verification, and
@@ -133,7 +93,7 @@ impl Bundler {
         Ui::meta("source", file.display());
 
         let bundler = Self::new(directories);
-        let mut bundled = bundler.bundle_with_strategy(file, options.strategy)?;
+        let mut bundled = bundler.bundle_with(file, options.strategy)?;
 
         if options.strip_local {
             Ui::meta("strip-local", "enabled");
@@ -188,15 +148,11 @@ impl Bundler {
 
     /// Bundles `entry_point` using the default [`BundleStrategyKind::TreeSitter`] strategy.
     pub fn bundle(&self, entry_point: &Path) -> Result<String> {
-        self.bundle_with_strategy(entry_point, BundleStrategyKind::TreeSitter)
+        self.bundle_with(entry_point, BundleStrategyKind::TreeSitter)
     }
 
     /// Bundles `entry_point` using the explicitly selected [`BundleStrategyKind`].
-    pub fn bundle_with_strategy(
-        &self,
-        entry_point: &Path,
-        strategy: BundleStrategyKind,
-    ) -> Result<String> {
+    pub fn bundle_with(&self, entry_point: &Path, strategy: BundleStrategyKind) -> Result<String> {
         if !entry_point.is_file() {
             anyhow::bail!(
                 "Invalid target: '{}' is a directory or does not exist.",
@@ -219,19 +175,20 @@ impl Bundler {
     /// Checks that `source` parses and type-checks under the configured C++ compiler using
     /// `-fsyntax-only` on a temporary `.cpp` file.
     pub fn verify_bundle(source: &str, config: &Configuration) -> Result<()> {
-        let temp = TempBundleFile::create(source)?;
+        let temp = TempFile::create("bundle-verify", "cpp", source.as_bytes())?;
         let std_flag = format!("-std=c++{}", config.build.std);
+        let spawn_err = || {
+            format!(
+                "Failed to execute compiler '{}' for bundle verification",
+                config.build.compiler
+            )
+        };
         let output = std::process::Command::new(&config.build.compiler)
             .arg(&std_flag)
             .arg("-fsyntax-only")
-            .arg(&temp.path)
+            .arg(temp.path())
             .output()
-            .with_context(|| {
-                format!(
-                    "Failed to execute compiler '{}' for bundle verification",
-                    config.build.compiler
-                )
-            })?;
+            .with_context(spawn_err)?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -285,10 +242,10 @@ mod tests {
 
         let bundler = Bundler::new(vec![dir.clone()]);
         let ts_out = bundler
-            .bundle_with_strategy(&main_cpp, BundleStrategyKind::TreeSitter)
+            .bundle_with(&main_cpp, BundleStrategyKind::TreeSitter)
             .unwrap();
         let topo_out = bundler
-            .bundle_with_strategy(&main_cpp, BundleStrategyKind::Topological)
+            .bundle_with(&main_cpp, BundleStrategyKind::Topological)
             .unwrap();
 
         assert!(ts_out.contains("keep_me"));

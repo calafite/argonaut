@@ -28,18 +28,20 @@ impl Resolver {
         } else {
             None
         };
-        if let Some(parent) = local_parent {
-            let local = parent.join(&include.path);
-            if local.exists() {
-                return Some(Self::canonicalize(local));
-            }
+        if let Some(found) = local_parent.and_then(|dir| Self::find_file(dir, &include.path)) {
+            return Some(found);
         }
 
-        for directory in &self.include_dirs {
-            let candidate = directory.join(&include.path);
-            if candidate.exists() {
-                return Some(Self::canonicalize(candidate));
-            }
+        self.include_dirs
+            .iter()
+            .find_map(|dir| Self::find_file(dir, &include.path))
+    }
+
+    /// Searches `dir` for `target` and returns its canonical path if it exists.
+    fn find_file(dir: &Path, target: &str) -> Option<PathBuf> {
+        let candidate = dir.join(target);
+        if candidate.exists() {
+            return Some(Self::canonicalize(candidate));
         }
         None
     }
@@ -66,8 +68,8 @@ fn strip_include(line: &str) -> Option<&str> {
 
 /// Extracts the path and delimiter style from the argument portion of an `#include` line.
 fn extract_include(target: &str) -> Option<Include> {
-    let str_like = target.strip_prefix('"');
-    if let Some(rest) = str_like {
+    let quote_rest = target.strip_prefix('"');
+    if let Some(rest) = quote_rest {
         let end_index = rest.find('"')?;
         return Some(Include {
             path: rest[..end_index].to_string(),
@@ -75,8 +77,8 @@ fn extract_include(target: &str) -> Option<Include> {
         });
     }
 
-    let bracket_include = target.strip_prefix('<');
-    if let Some(rest) = bracket_include {
+    let angle_rest = target.strip_prefix('<');
+    if let Some(rest) = angle_rest {
         let end_index = rest.find('>')?;
         return Some(Include {
             path: rest[..end_index].to_string(),

@@ -237,7 +237,7 @@ fn tree_sitter_bundler_shakes_unused_code_and_compiles_end_to_end() {
 
     let bundler = Bundler::new(vec![include_dir]);
     let bundled = bundler
-        .bundle_with_strategy(&main_cpp, BundleStrategyKind::TreeSitter)
+        .bundle_with(&main_cpp, BundleStrategyKind::TreeSitter)
         .expect("tree-sitter bundling should succeed");
 
     assert!(bundled.contains("namespace algo"));
@@ -281,7 +281,7 @@ fn topological_bundler_inlines_post_order_and_rejects_cycles() {
 
     let bundler = Bundler::new(vec![inc.clone()]);
     let bundled = bundler
-        .bundle_with_strategy(&main_cpp, BundleStrategyKind::Topological)
+        .bundle_with(&main_cpp, BundleStrategyKind::Topological)
         .expect("topological bundling should succeed");
 
     let base_pos = bundled.find("base_fn").unwrap();
@@ -308,7 +308,7 @@ fn topological_bundler_inlines_post_order_and_rejects_cycles() {
     fs::write(&cycle_main, "#include \"cycle_a.hpp\"\nint main() {}\n").unwrap();
 
     let cycle_err = bundler
-        .bundle_with_strategy(&cycle_main, BundleStrategyKind::Topological)
+        .bundle_with(&cycle_main, BundleStrategyKind::Topological)
         .expect_err("circular include should return an error");
     assert!(cycle_err.to_string().contains("Circular #include"));
 }

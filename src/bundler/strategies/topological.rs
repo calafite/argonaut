@@ -35,29 +35,28 @@ impl TopologicalInliner {
 
     /// Recursively visits `file`, detects cycles, and appends non-include lines to `output`.
     fn dfs(&mut self, file: &Path, resolver: &Resolver, output: &mut String) -> Result<()> {
-        let canon = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        let full_path = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
 
-        if self.emitted.contains(&canon) {
+        if self.emitted.contains(&full_path) {
             return Ok(());
         }
-        if !self.call_stack.insert(canon.clone()) {
+        if !self.call_stack.insert(full_path.clone()) {
             bail!(
                 "Circular #include dependency detected involving: {}",
-                canon.display()
+                full_path.display()
             );
         }
 
-        let raw_content = fs::read_to_string(&canon)
-            .with_context(|| format!("Failed to read source: {}", canon.display()))?;
+        let read_err = || format!("Failed to read source: {}", full_path.display());
+        let raw_content = fs::read_to_string(&full_path).with_context(read_err)?;
+        let clean_content = strip_comments(&raw_content);
 
-        let cleaned_content = strip_comments(&raw_content);
-
-        for (raw_line, clean_line) in raw_content.lines().zip(cleaned_content.lines()) {
-            self.process_line(raw_line, clean_line, &canon, resolver, output)?;
+        for (raw_line, clean_line) in raw_content.lines().zip(clean_content.lines()) {
+            self.process_line(raw_line, clean_line, &full_path, resolver, output)?;
         }
 
-        self.call_stack.remove(&canon);
-        self.emitted.insert(canon);
+        self.call_stack.remove(&full_path);
+        self.emitted.insert(full_path);
         Ok(())
     }
 
@@ -68,26 +67,26 @@ impl TopologicalInliner {
         clean_line: &str,
         current_file: &Path,
         resolver: &Resolver,
-        out: &mut String,
+        output: &mut String,
     ) -> Result<()> {
-        let trimmed_clean = clean_line.trim();
+        let trimmed = clean_line.trim();
 
-        if trimmed_clean.starts_with("#pragma once") {
+        if trimmed.starts_with("#pragma once") {
             return Ok(());
         }
 
-        if let Some(inc) = parse_include(trimmed_clean) {
-            if let Some(resolved_path) = resolver.resolve(&inc, current_file) {
-                self.dfs(&resolved_path, resolver, out)?;
+        if let Some(include) = parse_include(trimmed) {
+            if let Some(resolved) = resolver.resolve(&include, current_file) {
+                self.dfs(&resolved, resolver, output)?;
             } else {
-                let formatted = Self::format_include(&inc.path, inc.is_quote);
+                let formatted = Self::format_include(&include.path, include.is_quote);
                 self.system_includes.insert(formatted);
             }
             return Ok(());
         }
 
-        out.push_str(raw_line);
-        out.push('\n');
+        output.push_str(raw_line);
+        output.push('\n');
         Ok(())
     }
 
@@ -107,24 +106,24 @@ impl BundleStrategy for TopologicalInliner {
         let mut body = String::new();
         self.dfs(entry, resolver, &mut body)?;
 
-        let mut sys_list: Vec<_> = self.system_includes.iter().cloned().collect();
-        sys_list.sort();
+        let mut system_list: Vec<_> = self.system_includes.iter().cloned().collect();
+        system_list.sort();
 
-        let mut final_bundle = String::new();
-        final_bundle
+        let mut bundle_text = String::new();
+        bundle_text
             .push_str("// ====================================================================\n");
-        final_bundle.push_str("// Bundled by Argonaut\n");
-        final_bundle.push_str(
+        bundle_text.push_str("// Bundled by Argonaut\n");
+        bundle_text.push_str(
             "// ====================================================================\n\n",
         );
 
-        for sys in sys_list {
-            final_bundle.push_str(&format!("#include {}\n", sys));
+        for header in system_list {
+            bundle_text.push_str(&format!("#include {}\n", header));
         }
-        final_bundle.push('\n');
-        final_bundle.push_str(&body);
+        bundle_text.push('\n');
+        bundle_text.push_str(&body);
 
-        Ok(final_bundle
+        Ok(bundle_text
             .replace("\n\n\n\n", "\n\n")
             .replace("\n\n\n", "\n\n"))
     }
