@@ -26,16 +26,19 @@ pub struct SandboxConfig {
 #[cfg(target_os = "linux")]
 pub fn apply_sandbox(config: SandboxConfig) -> Result<(), String> {
     use libseccomp::{ScmpAction, ScmpFilterContext, error::SeccompError};
-    let closure = |error: SeccompError| format!("Failed to initialise BPF context: {error}");
-    let mut filter = ScmpFilterContext::new(ScmpAction::Allow).map_err(closure)?;
+
+    let init_err = |err: SeccompError| format!("Failed to initialise BPF context: {err}");
+    let mut filter = ScmpFilterContext::new(ScmpAction::Allow).map_err(init_err)?;
+
     register_rules(&mut filter, &NET_DENYLIST, ScmpAction::KillProcess)?;
     register_rules(&mut filter, &PROC_DENYLIST, ScmpAction::KillProcess)?;
     if !config.allow_threads {
         register_rules(&mut filter, &THREAD_SYSCALLS, ScmpAction::KillProcess)?;
     }
     register_rules(&mut filter, &FS_DENYLIST, ScmpAction::Errno(libc::EPERM))?;
-    let closure = |error: SeccompError| format!("Failed to commit seccomp filter: {error}");
-    filter.load().map_err(closure)?;
+
+    let commit_err = |err: SeccompError| format!("Failed to commit seccomp filter: {err}");
+    filter.load().map_err(commit_err)?;
     Ok(())
 }
 
@@ -45,12 +48,12 @@ fn register_rules(
     syscalls: &[&str],
     action: libseccomp::ScmpAction,
 ) -> Result<(), String> {
-    for &syscall in syscalls {
-        if let Ok(syscall) = libseccomp::ScmpSyscall::from_name(syscall) {
-            let closure = |error: libseccomp::error::SeccompError| {
-                format!("Failed to add rule for '{syscall}': {error}")
+    for &name in syscalls {
+        if let Ok(syscall) = libseccomp::ScmpSyscall::from_name(name) {
+            let rule_err = |err: libseccomp::error::SeccompError| {
+                format!("Failed to add rule for '{name}': {err}")
             };
-            filter.add_rule(action, syscall).map_err(closure)?;
+            filter.add_rule(action, syscall).map_err(rule_err)?;
         }
     }
     Ok(())

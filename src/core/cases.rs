@@ -30,28 +30,29 @@ pub struct CaseManager;
 
 impl CaseManager {
     /// Adds a new numbered test case in `tests_dir`, returning the assigned numeric ID.
-    pub fn add_case_in_dir(tests_dir: &Path, input: &str, output: &str) -> Result<u32> {
-        fs::create_dir_all(tests_dir)
-            .with_context(|| format!("Failed to create test directory: {}", tests_dir.display()))?;
+    pub fn add_case(tests_dir: &Path, input: &str, output: &str) -> Result<u32> {
+        let dir_err = || format!("Failed to create test directory: {}", tests_dir.display());
+        fs::create_dir_all(tests_dir).with_context(dir_err)?;
 
-        let max_id = Self::max_numeric_id(tests_dir)?;
-        let next_id = max_id
+        let highest_id = Self::max_id(tests_dir)?;
+        let next_id = highest_id
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("Test case ID overflow in {}", tests_dir.display()))?;
 
         let in_path = tests_dir.join(format!("in_{next_id}.txt"));
         let out_path = tests_dir.join(format!("out_{next_id}.txt"));
 
-        fs::write(&in_path, input)
-            .with_context(|| format!("Failed to write test input: {}", in_path.display()))?;
-        fs::write(&out_path, output)
-            .with_context(|| format!("Failed to write test output: {}", out_path.display()))?;
+        let in_err = || format!("Failed to write test input: {}", in_path.display());
+        fs::write(&in_path, input).with_context(in_err)?;
+
+        let out_err = || format!("Failed to write test output: {}", out_path.display());
+        fs::write(&out_path, output).with_context(out_err)?;
 
         Ok(next_id)
     }
 
     /// Lists all `in_<id>.txt` cases in `tests_dir` sorted numerically, paired with `out_<id>.txt`.
-    pub fn list_cases_in_dir(tests_dir: &Path) -> Result<Vec<CaseEntry>> {
+    pub fn list_cases(tests_dir: &Path) -> Result<Vec<CaseEntry>> {
         if !tests_dir.exists() {
             return Ok(Vec::new());
         }
@@ -62,17 +63,18 @@ impl CaseManager {
             );
         }
 
-        let entries = fs::read_dir(tests_dir)
-            .with_context(|| format!("Failed to read test directory: {}", tests_dir.display()))?;
+        let read_err = || format!("Failed to read test directory: {}", tests_dir.display());
+        let entries = fs::read_dir(tests_dir).with_context(read_err)?;
 
         let mut cases = Vec::new();
         for entry in entries {
-            let entry = entry.with_context(|| {
+            let entry_err = || {
                 format!(
                     "Failed to inspect entry in test directory: {}",
                     tests_dir.display()
                 )
-            })?;
+            };
+            let entry = entry.with_context(entry_err)?;
             let path = entry.path();
             if !path.is_file() {
                 continue;
@@ -80,23 +82,19 @@ impl CaseManager {
 
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy();
-            let id = match Self::extract_case_id(&name, "in_") {
+            let id = match Self::parse_id(&name, "in_") {
                 Some(id) => id,
                 None => continue,
             };
 
-            let input_bytes = fs::metadata(&path)
-                .with_context(|| format!("Failed to stat input file: {}", path.display()))?
-                .len();
+            let stat_err = || format!("Failed to stat input file: {}", path.display());
+            let input_bytes = fs::metadata(&path).with_context(stat_err)?.len();
 
-            let candidate_out = tests_dir.join(format!("out_{id}.txt"));
-            let (output_path, output_bytes) = if candidate_out.is_file() {
-                let bytes = fs::metadata(&candidate_out)
-                    .with_context(|| {
-                        format!("Failed to stat output file: {}", candidate_out.display())
-                    })?
-                    .len();
-                (Some(candidate_out), Some(bytes))
+            let out_file = tests_dir.join(format!("out_{id}.txt"));
+            let (output_path, output_bytes) = if out_file.is_file() {
+                let out_stat = || format!("Failed to stat output file: {}", out_file.display());
+                let bytes = fs::metadata(&out_file).with_context(out_stat)?.len();
+                (Some(out_file), Some(bytes))
             } else {
                 (None, None)
             };
@@ -110,12 +108,12 @@ impl CaseManager {
             });
         }
 
-        cases.sort_by_key(|entry| Self::case_sort_key(&entry.id));
+        cases.sort_by_key(|entry| Self::sort_key(&entry.id));
         Ok(cases)
     }
 
     /// Removes `in_<id>.txt` and `out_<id>.txt` from `tests_dir`, failing if neither exists.
-    pub fn remove_case_in_dir(tests_dir: &Path, id: &str) -> Result<()> {
+    pub fn remove_case(tests_dir: &Path, id: &str) -> Result<()> {
         if id.is_empty() || id.contains('/') || id.contains('\\') {
             anyhow::bail!("Invalid test case ID '{}'", id);
         }
@@ -125,13 +123,13 @@ impl CaseManager {
         let mut removed_any = false;
 
         if in_path.exists() {
-            fs::remove_file(&in_path)
-                .with_context(|| format!("Failed to remove input file: {}", in_path.display()))?;
+            let in_err = || format!("Failed to remove input file: {}", in_path.display());
+            fs::remove_file(&in_path).with_context(in_err)?;
             removed_any = true;
         }
         if out_path.exists() {
-            fs::remove_file(&out_path)
-                .with_context(|| format!("Failed to remove output file: {}", out_path.display()))?;
+            let out_err = || format!("Failed to remove output file: {}", out_path.display());
+            fs::remove_file(&out_path).with_context(out_err)?;
             removed_any = true;
         }
 
@@ -148,11 +146,13 @@ impl CaseManager {
         input_file: Option<&Path>,
         output_file: Option<&Path>,
     ) -> Result<()> {
-        let (tests_dir, display) = Self::resolve_tests_dir(target)?;
+        let (tests_dir, display) = Self::tests_dir(target)?;
 
         let input = match input_file {
-            Some(path) => fs::read_to_string(path)
-                .with_context(|| format!("Failed to read input file: {}", path.display()))?,
+            Some(path) => {
+                let in_err = || format!("Failed to read input file: {}", path.display());
+                fs::read_to_string(path).with_context(in_err)?
+            }
             None => {
                 Ui::info("Reading test input from stdin (Ctrl+D when done)...");
                 let mut buffer = String::new();
@@ -164,12 +164,14 @@ impl CaseManager {
         };
 
         let output = match output_file {
-            Some(path) => fs::read_to_string(path)
-                .with_context(|| format!("Failed to read output file: {}", path.display()))?,
+            Some(path) => {
+                let out_err = || format!("Failed to read output file: {}", path.display());
+                fs::read_to_string(path).with_context(out_err)?
+            }
             None => String::new(),
         };
 
-        let id = Self::add_case_in_dir(&tests_dir, &input, &output)?;
+        let id = Self::add_case(&tests_dir, &input, &output)?;
         Ui::section("Test Cases");
         Ui::meta("target", display);
         Ui::ok(format!("added test case {id} in {}", tests_dir.display()));
@@ -178,8 +180,8 @@ impl CaseManager {
 
     /// Resolves `target` and prints all saved test cases with byte sizes and previews.
     pub fn execute_ls(target: Option<&str>) -> Result<()> {
-        let (tests_dir, display) = Self::resolve_tests_dir(target)?;
-        let cases = Self::list_cases_in_dir(&tests_dir)?;
+        let (tests_dir, display) = Self::tests_dir(target)?;
+        let cases = Self::list_cases(&tests_dir)?;
 
         Ui::section("Test Cases");
         Ui::meta("target", display);
@@ -215,8 +217,8 @@ impl CaseManager {
 
     /// Resolves `target` and removes the test case identified by `id`.
     pub fn execute_rm(target: Option<&str>, id: &str) -> Result<()> {
-        let (tests_dir, display) = Self::resolve_tests_dir(target)?;
-        Self::remove_case_in_dir(&tests_dir, id)?;
+        let (tests_dir, display) = Self::tests_dir(target)?;
+        Self::remove_case(&tests_dir, id)?;
 
         Ui::section("Test Cases");
         Ui::meta("target", display);
@@ -225,7 +227,7 @@ impl CaseManager {
     }
 
     /// Resolves `target` to its binary and returns the associated `.argo/tests/<stem>` path and display label.
-    fn resolve_tests_dir(target: Option<&str>) -> Result<(PathBuf, String)> {
+    fn tests_dir(target: Option<&str>) -> Result<(PathBuf, String)> {
         let (binary, display) = Compiler::resolve_target(target)?;
         let stem = binary.file_stem().unwrap_or_default().to_string_lossy();
         let layout = ProjectLayout::from_binary(&binary);
@@ -233,39 +235,39 @@ impl CaseManager {
     }
 
     /// Computes the highest existing numeric case ID among `in_<id>.txt` and `out_<id>.txt` files.
-    fn max_numeric_id(tests_dir: &Path) -> Result<u32> {
-        let entries = fs::read_dir(tests_dir)
-            .with_context(|| format!("Failed to read test directory: {}", tests_dir.display()))?;
-        let mut max_id = 0u32;
+    fn max_id(tests_dir: &Path) -> Result<u32> {
+        let read_err = || format!("Failed to read test directory: {}", tests_dir.display());
+        let entries = fs::read_dir(tests_dir).with_context(read_err)?;
+        let mut highest_id = 0u32;
 
         for entry in entries {
-            let entry = entry.with_context(|| {
+            let entry_err = || {
                 format!(
                     "Failed to inspect entry in test directory: {}",
                     tests_dir.display()
                 )
-            })?;
+            };
+            let entry = entry.with_context(entry_err)?;
             if !entry.path().is_file() {
                 continue;
             }
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy();
-            let candidate = Self::extract_case_id(&name, "in_")
-                .or_else(|| Self::extract_case_id(&name, "out_"));
+            let candidate = Self::parse_id(&name, "in_").or_else(|| Self::parse_id(&name, "out_"));
             let numeric_id = match candidate.and_then(|id| id.parse::<u32>().ok()) {
                 Some(parsed) => parsed,
                 None => continue,
             };
-            if numeric_id > max_id {
-                max_id = numeric_id;
+            if numeric_id > highest_id {
+                highest_id = numeric_id;
             }
         }
 
-        Ok(max_id)
+        Ok(highest_id)
     }
 
     /// Extracts `<id>` from `<prefix><id>.txt` when non-empty.
-    fn extract_case_id<'a>(file_name: &'a str, prefix: &str) -> Option<&'a str> {
+    fn parse_id<'a>(file_name: &'a str, prefix: &str) -> Option<&'a str> {
         let stripped = file_name.strip_prefix(prefix)?.strip_suffix(".txt")?;
         if stripped.is_empty() {
             None
@@ -275,7 +277,7 @@ impl CaseManager {
     }
 
     /// Produces a sort key placing numeric case IDs in ascending numerical order before non-numeric IDs.
-    fn case_sort_key(id: &str) -> (bool, u32, String) {
+    fn sort_key(id: &str) -> (bool, u32, String) {
         match id.parse::<u32>() {
             Ok(numeric) => (false, numeric, String::new()),
             Err(_) => (true, u32::MAX, id.to_string()),

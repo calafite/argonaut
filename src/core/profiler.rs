@@ -437,7 +437,7 @@ impl Profiler {
         };
         let has_sanitizers = match meta {
             Some(m) => m.sanitizers,
-            None => Runner::is_sanitizer_binary(binary),
+            None => Runner::has_sanitizer(binary),
         };
 
         let kind = match (is_debug, has_sanitizers) {

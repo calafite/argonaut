@@ -3,16 +3,13 @@ use crate::core::compiler::{BuildArguments, Compiler};
 use crate::core::runner::{ExecutionResult, Runner, RunnerFlags};
 use crate::parser::payload::TestCase;
 use crate::utils::paths::{PathUtilities, ProjectLayout};
+use crate::utils::temp::TempFile;
 use crate::utils::ui::Ui;
 use anyhow::{Context, Result};
 use colored::Colorize;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Monotonic counter ensuring unique temporary output file names across concurrent checker runs.
-static NEXT_TEMP_OUTPUT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Options customizing test validation, case filtering, custom checkers, and stale binary rebuilds.
 #[derive(Debug, Clone, Default)]
@@ -47,54 +44,6 @@ struct PreparedChecker {
     is_sanitizer: bool,
 }
 
-/// RAII guard for a temporary file storing solution stdout for custom checker verification.
-struct TempOutputFile {
-    /// Filesystem path of the temporary output file removed on drop.
-    path: PathBuf,
-}
-
-impl TempOutputFile {
-    /// Creates a unique file in `std::env::temp_dir()` containing `contents`.
-    fn create(contents: &str) -> Result<Self> {
-        let pid = std::process::id();
-        let base_dir = std::env::temp_dir();
-        loop {
-            let seq = NEXT_TEMP_OUTPUT_ID.fetch_add(1, Ordering::Relaxed);
-            let path = base_dir.join(format!("argonaut_checker_actual_{pid}_{seq}.txt"));
-            let open_res = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path);
-            let mut file = match open_res {
-                Ok(file) => file,
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(err).with_context(|| {
-                        format!(
-                            "Failed to create temporary checker output file: {}",
-                            path.display()
-                        )
-                    });
-                }
-            };
-            file.write_all(contents.as_bytes()).with_context(|| {
-                format!(
-                    "Failed to write temporary checker output file: {}",
-                    path.display()
-                )
-            })?;
-            return Ok(Self { path });
-        }
-    }
-}
-
-impl Drop for TempOutputFile {
-    /// Removes the temporary checker output file when the guard leaves scope.
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
 /// Time and memory constraints extracted from problem header comments in a source file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ProblemLimits {
@@ -110,7 +59,7 @@ pub struct Tester;
 impl Tester {
     /// Resolves the test target binary, warns if stale, and runs its suite or interactive fallback.
     pub fn execute_test(target: Option<&str>, force_input: bool, no_input: bool) -> Result<()> {
-        Self::execute_test_with_options(
+        Self::test_with(
             target,
             force_input,
             no_input,
@@ -120,7 +69,7 @@ impl Tester {
     }
 
     /// Resolves the test target binary, handles stale rebuilds, and runs the suite with `options`.
-    pub fn execute_test_with_options(
+    pub fn test_with(
         target: Option<&str>,
         force_input: bool,
         no_input: bool,
@@ -130,9 +79,10 @@ impl Tester {
         let (mut binary, display) = Compiler::resolve_target(target)?;
         Ui::section("Running Tests");
         Ui::meta("target", display);
+
         if let Some(source_path) = Compiler::stale_source(&binary) {
             if options.rebuild {
-                binary = Self::rebuild_stale_binary(&binary, &source_path, config)?;
+                binary = Self::rebuild_binary(&binary, &source_path, config)?;
                 Ui::ok("rebuilt stale binary");
             } else {
                 Ui::warn(format!(
@@ -142,16 +92,18 @@ impl Tester {
                 ));
             }
         }
-        let summary = Self::run_suite_report(&binary, &options)?;
+
+        let summary = Self::suite_report(&binary, &options)?;
         if summary.total > 0 {
             return Ok(());
         }
+
         let use_file = Runner::resolve_input(&binary, force_input, no_input)?;
         Runner::run(&binary, use_file)
     }
 
     /// Rebuilds a stale `binary` from `source_path` preserving recorded metadata or falling back to `config`.
-    fn rebuild_stale_binary(
+    fn rebuild_binary(
         binary: &Path,
         source_path: &Path,
         config: &Configuration,
@@ -181,71 +133,66 @@ impl Tester {
     /// Saves sample test cases for `problem_name` relative to `.`, removing any pre-existing
     /// `in_*.txt` and `out_*.txt` files first.
     pub fn save_tests(problem_name: &str, tests: &[TestCase]) -> Result<()> {
-        Self::save_tests_in_dir(Path::new("."), problem_name, tests)
+        Self::save_dir(Path::new("."), problem_name, tests)
     }
 
     /// Saves sample test cases for `problem_name` into `<base_dir>/<problem_name>/.argo/tests/<problem_name>/`,
     /// removing any pre-existing `in_*.txt` and `out_*.txt` files first.
-    pub fn save_tests_in_dir(
-        base_dir: &Path,
-        problem_name: &str,
-        tests: &[TestCase],
-    ) -> Result<()> {
+    pub fn save_dir(base_dir: &Path, problem_name: &str, tests: &[TestCase]) -> Result<()> {
         let layout = ProjectLayout::new(base_dir.join(problem_name));
-        let test_directory = layout.tests_dir(problem_name);
+        let test_dir = layout.tests_dir(problem_name);
 
-        let closure = || {
+        let dir_err = || {
             format!(
                 "Failed to create test directory layout: {}",
-                test_directory.display()
+                test_dir.display()
             )
         };
-        fs::create_dir_all(&test_directory).with_context(closure)?;
+        fs::create_dir_all(&test_dir).with_context(dir_err)?;
 
-        Self::clear_test_files(&test_directory)?;
+        Self::clear_tests(&test_dir)?;
 
         for (index, test) in tests.iter().enumerate() {
-            let input = test_directory.join(format!("in_{}.txt", index + 1));
-            let output = test_directory.join(format!("out_{}.txt", index + 1));
+            let input = test_dir.join(format!("in_{}.txt", index + 1));
+            let output = test_dir.join(format!("out_{}.txt", index + 1));
 
-            let closure = || format!("Failed to write input payload: {}", input.display());
-            fs::write(&input, &test.input).with_context(closure)?;
+            let in_err = || format!("Failed to write input payload: {}", input.display());
+            fs::write(&input, &test.input).with_context(in_err)?;
 
-            let closure = || format!("Failed to write output payload: {}", output.display());
-            fs::write(&output, &test.output).with_context(closure)?;
+            let out_err = || format!("Failed to write output payload: {}", output.display());
+            fs::write(&output, &test.output).with_context(out_err)?;
         }
 
         Ok(())
     }
 
-    /// Removes pre-existing `in_*.txt` and `out_*.txt` files from `test_directory`.
-    fn clear_test_files(test_directory: &Path) -> Result<()> {
-        let entries = fs::read_dir(test_directory).with_context(|| {
-            format!(
-                "Failed to read test directory: {}",
-                test_directory.display()
-            )
-        })?;
+    /// Removes pre-existing `in_*.txt` and `out_*.txt` files from `test_dir`.
+    fn clear_tests(test_dir: &Path) -> Result<()> {
+        let read_err = || format!("Failed to read test directory: {}", test_dir.display());
+        let entries = fs::read_dir(test_dir).with_context(read_err)?;
 
         for entry in entries {
-            let entry = entry.with_context(|| {
+            let entry_err = || {
                 format!(
                     "Failed to inspect entry in test directory: {}",
-                    test_directory.display()
+                    test_dir.display()
                 )
-            })?;
+            };
+            let entry = entry.with_context(entry_err)?;
             let path = entry.path();
             if !path.is_file() {
                 continue;
             }
+
             let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            let is_test_file = (name_str.starts_with("in_") || name_str.starts_with("out_"))
-                && name_str.ends_with(".txt");
-            if is_test_file {
-                fs::remove_file(&path).with_context(|| {
-                    format!("Failed to remove stale test file: {}", path.display())
-                })?;
+            let name_text = name.to_string_lossy();
+            let is_input = name_text.starts_with("in_");
+            let is_output = name_text.starts_with("out_");
+            let is_test = (is_input || is_output) && name_text.ends_with(".txt");
+
+            if is_test {
+                let remove_err = || format!("Failed to remove stale test file: {}", path.display());
+                fs::remove_file(&path).with_context(remove_err)?;
             }
         }
 
@@ -254,22 +201,22 @@ impl Tester {
 
     /// Discovers and executes numbered `in_<id>.txt`/`out_<id>.txt` test pairs for `binary`.
     pub fn run_suite(binary: &Path) -> Result<usize> {
-        Self::run_suite_with_options(binary, &TestOptions::default())
+        Self::suite_with(binary, &TestOptions::default())
     }
 
     /// Discovers and executes test cases for `binary` using `options`, returning total cases run.
-    pub fn run_suite_with_options(binary: &Path, options: &TestOptions) -> Result<usize> {
-        let summary = Self::run_suite_report(binary, options)?;
+    pub fn suite_with(binary: &Path, options: &TestOptions) -> Result<usize> {
+        let summary = Self::suite_report(binary, options)?;
         Ok(summary.total)
     }
 
     /// Discovers and executes test cases for `binary` using `options`, returning pass and total counts.
-    pub fn run_suite_report(binary: &Path, options: &TestOptions) -> Result<SuiteSummary> {
+    pub fn suite_report(binary: &Path, options: &TestOptions) -> Result<SuiteSummary> {
         let stem = binary.file_stem().unwrap_or_default().to_string_lossy();
         let layout = ProjectLayout::from_binary(binary);
-        let test_directory = layout.tests_dir(&stem);
+        let test_dir = layout.tests_dir(&stem);
 
-        let mut test_cases = Self::discover_test_cases(&test_directory);
+        let mut test_cases = Self::discover_cases(&test_dir);
         if let Some(ref requested_id) = options.case_filter {
             let trimmed = requested_id.trim();
             test_cases.retain(|(id, _, _)| id == trimmed);
@@ -277,7 +224,7 @@ impl Tester {
                 anyhow::bail!(
                     "Requested test case '{}' was not found in {}",
                     trimmed,
-                    test_directory.display()
+                    test_dir.display()
                 );
             }
         }
@@ -286,10 +233,10 @@ impl Tester {
             return Ok(SuiteSummary::default());
         }
 
-        let prepared_checker = match options.checker {
+        let checker = match options.checker {
             Some(ref checker_path) => {
                 let checker_bin = Self::prepare_checker(checker_path)?;
-                let is_sanitizer = Runner::is_sanitizer_binary(&checker_bin);
+                let is_sanitizer = Runner::has_sanitizer(&checker_bin);
                 Some(PreparedChecker {
                     binary: checker_bin,
                     is_sanitizer,
@@ -298,8 +245,8 @@ impl Tester {
             None => None,
         };
 
-        let limits = Self::parse_problem_limits(binary);
-        let is_san = Runner::is_sanitizer_binary(binary);
+        let limits = Self::parse_limits(binary);
+        let is_san = Runner::has_sanitizer(binary);
         let flags = RunnerFlags {
             time_limit_ms: limits.time_limit_ms,
             memory_limit_mb: limits.memory_limit_mb,
@@ -314,15 +261,15 @@ impl Tester {
         let total = test_cases.len();
 
         for (id, in_file, out_file) in &test_cases {
-            let expected = if prepared_checker.is_none() {
+            let expected = if checker.is_none() {
                 fs::read_to_string(out_file)?
             } else {
                 String::new()
             };
 
-            match Runner::execute_captured(binary, in_file, flags) {
+            match Runner::run_captured(binary, in_file, flags) {
                 Ok(result) => {
-                    let accepted = Self::evaluate_case(
+                    let accepted = Self::eval_case(
                         binary,
                         in_file,
                         out_file,
@@ -332,7 +279,7 @@ impl Tester {
                         limits,
                         flags,
                         options,
-                        prepared_checker.as_ref(),
+                        checker.as_ref(),
                     );
                     if accepted {
                         passed += 1;
@@ -349,26 +296,26 @@ impl Tester {
         Ok(SuiteSummary { passed, total })
     }
 
-    /// Scans `test_directory` for paired `in_<id>.txt` and `out_<id>.txt` files sorted numerically.
-    fn discover_test_cases(test_directory: &Path) -> Vec<(String, PathBuf, PathBuf)> {
-        if !test_directory.exists() || !test_directory.is_dir() {
+    /// Scans `test_dir` for paired `in_<id>.txt` and `out_<id>.txt` files sorted numerically.
+    fn discover_cases(test_dir: &Path) -> Vec<(String, PathBuf, PathBuf)> {
+        if !test_dir.exists() || !test_dir.is_dir() {
             return Vec::new();
         }
 
         let mut test_cases = Vec::new();
-        if let Ok(entries) = fs::read_dir(test_directory) {
+        if let Ok(entries) = fs::read_dir(test_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let id = match name
                     .strip_prefix("in_")
-                    .and_then(|s| s.strip_suffix(".txt"))
+                    .and_then(|text| text.strip_suffix(".txt"))
                 {
                     Some(id) if !id.is_empty() => id.to_string(),
                     _ => continue,
                 };
-                let output_file = test_directory.join(format!("out_{}.txt", id));
-                if output_file.exists() {
-                    test_cases.push((id, entry.path(), output_file));
+                let out_file = test_dir.join(format!("out_{}.txt", id));
+                if out_file.exists() {
+                    test_cases.push((id, entry.path(), out_file));
                 }
             }
         }
@@ -387,7 +334,8 @@ impl Tester {
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("cpp"));
         if is_cpp {
-            return Compiler::build(BuildArguments::new().file(checker_path).cmd("g++").std(20));
+            let args = BuildArguments::new().file(checker_path).cmd("g++").std(20);
+            return Compiler::build(args);
         }
 
         if !checker_path.is_file() {
@@ -401,7 +349,7 @@ impl Tester {
 
     /// Classifies a single test execution result, renders its UI row, and returns `true` for `AC`.
     #[allow(clippy::too_many_arguments)]
-    fn evaluate_case(
+    fn eval_case(
         binary: &Path,
         in_file: &Path,
         out_file: &Path,
@@ -421,7 +369,7 @@ impl Tester {
             return false;
         }
 
-        if Self::is_memory_limit_exceeded(result, limits.memory_limit_mb) {
+        if Self::is_mle(result, limits.memory_limit_mb) {
             Ui::test_metric(id, "MLE", time_ms, peak_kb, "Memory Limit Exceeded");
             return false;
         }
@@ -431,14 +379,14 @@ impl Tester {
             if !result.stderr.is_empty() {
                 println!("{}", result.stderr.trim().dimmed());
             }
-            if Self::is_crash_signal(result.signal) {
-                Runner::print_trace_for_input(binary, Some(in_file), flags.bt_limit);
+            if Self::is_crash(result.signal) {
+                Runner::trace_input(binary, Some(in_file), flags.bt_limit);
             }
             return false;
         }
 
         if let Some(prepared) = checker {
-            return Self::evaluate_with_checker(
+            return Self::eval_checker(
                 prepared,
                 in_file,
                 out_file,
@@ -449,7 +397,7 @@ impl Tester {
             );
         }
 
-        if Self::validate_output_with_options(&result.stdout, expected, options) {
+        if Self::check_output(&result.stdout, expected, options) {
             Ui::test_metric(id, "AC", time_ms, peak_kb, "Accepted");
             return true;
         }
@@ -460,16 +408,16 @@ impl Tester {
     }
 
     /// Runs a prepared custom checker binary with `<in> <actual> <expected>` arguments and renders the verdict.
-    fn evaluate_with_checker(
+    fn eval_checker(
         checker: &PreparedChecker,
         in_file: &Path,
         out_file: &Path,
         id: &str,
-        actual_stdout: &str,
+        actual_out: &str,
         time_ms: f64,
         peak_kb: Option<u64>,
     ) -> bool {
-        let temp_actual = match TempOutputFile::create(actual_stdout) {
+        let temp_actual = match TempFile::create("checker", "txt", actual_out.as_bytes()) {
             Ok(file) => file,
             Err(error) => {
                 Ui::test_metric(id, "ERR", time_ms, peak_kb, "Checker Setup Failed");
@@ -480,7 +428,7 @@ impl Tester {
 
         let args = vec![
             in_file.to_string_lossy().into_owned(),
-            temp_actual.path.to_string_lossy().into_owned(),
+            temp_actual.path().to_string_lossy().into_owned(),
             out_file.to_string_lossy().into_owned(),
         ];
         let checker_flags = RunnerFlags {
@@ -491,12 +439,7 @@ impl Tester {
             ..RunnerFlags::default()
         };
 
-        let checker_result = match Runner::execute_captured_with_args(
-            &checker.binary,
-            &args,
-            in_file,
-            checker_flags,
-        ) {
+        let checker_res = match Runner::run_args(&checker.binary, &args, in_file, checker_flags) {
             Ok(res) => res,
             Err(error) => {
                 Ui::test_metric(id, "ERR", time_ms, peak_kb, "Checker Execution Failed");
@@ -505,40 +448,39 @@ impl Tester {
             }
         };
 
-        if !checker_result.timed_out && checker_result.status.success() {
+        if !checker_res.timed_out && checker_res.status.success() {
             Ui::test_metric(id, "AC", time_ms, peak_kb, "Accepted");
             return true;
         }
 
-        let desc = if checker_result.timed_out {
+        let desc = if checker_res.timed_out {
             "Checker Timed Out"
         } else {
             "Wrong Answer"
         };
         Ui::test_metric(id, "WA", time_ms, peak_kb, desc);
-        let trimmed_stderr = checker_result.stderr.trim();
-        if !trimmed_stderr.is_empty() {
-            println!("{}", trimmed_stderr.dimmed());
+
+        let trimmed_err = checker_res.stderr.trim();
+        if !trimmed_err.is_empty() {
+            println!("{}", trimmed_err.dimmed());
         }
         false
     }
 
-    /// Returns `true` when peak RSS exceeds `memory_limit_mb` or an aborted run threw `std::bad_alloc`.
-    pub(crate) fn is_memory_limit_exceeded(
-        result: &ExecutionResult,
-        memory_limit_mb: Option<usize>,
-    ) -> bool {
-        let limit_mb = match memory_limit_mb {
-            Some(mb) => mb,
+    /// Returns `true` when peak RSS exceeds `memory_limit` or an aborted run threw `std::bad_alloc`.
+    pub(crate) fn is_mle(result: &ExecutionResult, memory_limit: Option<usize>) -> bool {
+        let limit_mb = match memory_limit {
+            Some(megabytes) => megabytes,
             None => return false,
         };
 
-        result.peak_memory_kb > (limit_mb as u64) * 1024
-            || (!result.status.success() && result.stderr.contains("std::bad_alloc"))
+        let rss_overrun = result.peak_memory_kb > (limit_mb as u64) * 1024;
+        let bad_alloc = !result.status.success() && result.stderr.contains("std::bad_alloc");
+        rss_overrun || bad_alloc
     }
 
     /// Returns `true` when `signal` is a fatal crash signal eligible for automated GDB tracing.
-    fn is_crash_signal(signal: Option<i32>) -> bool {
+    fn is_crash(signal: Option<i32>) -> bool {
         #[cfg(unix)]
         {
             matches!(
@@ -554,19 +496,15 @@ impl Tester {
     }
 
     /// Compares `actual` and `expected` outputs token-by-token honoring `options.eps` and `options.ignore_case`.
-    pub fn validate_output_with_options(
-        actual: &str,
-        expected: &str,
-        options: &TestOptions,
-    ) -> bool {
-        let mut actual_tokens = actual.split_whitespace();
-        let mut expected_tokens = expected.split_whitespace();
+    pub fn check_output(actual: &str, expected: &str, options: &TestOptions) -> bool {
+        let mut actual_iter = actual.split_whitespace();
+        let mut expected_iter = expected.split_whitespace();
 
         loop {
-            match (actual_tokens.next(), expected_tokens.next()) {
+            match (actual_iter.next(), expected_iter.next()) {
                 (None, None) => return true,
-                (Some(act), Some(exp)) => {
-                    if !Self::tokens_match(act, exp, options) {
+                (Some(actual_tok), Some(expected_tok)) => {
+                    if !Self::tokens_match(actual_tok, expected_tok, options) {
                         return false;
                     }
                 }
@@ -578,18 +516,22 @@ impl Tester {
     /// Evaluates whether a single pair of output tokens matches under `options`.
     fn tokens_match(actual: &str, expected: &str, options: &TestOptions) -> bool {
         match options.eps {
-            Some(tol) => match (actual.parse::<f64>(), expected.parse::<f64>()) {
-                (Ok(a), Ok(b)) if a.is_finite() && b.is_finite() => {
-                    (a - b).abs() <= tol * 1.0_f64.max(b.abs())
+            Some(tolerance) => match (actual.parse::<f64>(), expected.parse::<f64>()) {
+                (Ok(actual_num), Ok(expected_num))
+                    if actual_num.is_finite() && expected_num.is_finite() =>
+                {
+                    let diff = (actual_num - expected_num).abs();
+                    let scale = 1.0_f64.max(expected_num.abs());
+                    diff <= tolerance * scale
                 }
-                _ => Self::compare_string_tokens(actual, expected, options.ignore_case),
+                _ => Self::compare_tokens(actual, expected, options.ignore_case),
             },
-            None => Self::compare_string_tokens(actual, expected, options.ignore_case),
+            None => Self::compare_tokens(actual, expected, options.ignore_case),
         }
     }
 
     /// Compares two non-numeric output tokens using exact or ASCII case-insensitive equality.
-    fn compare_string_tokens(actual: &str, expected: &str, ignore_case: bool) -> bool {
+    fn compare_tokens(actual: &str, expected: &str, ignore_case: bool) -> bool {
         if ignore_case {
             actual.eq_ignore_ascii_case(expected)
         } else {
@@ -598,9 +540,9 @@ impl Tester {
     }
 
     /// Parses `Time Limit:` and `Memory Limit:` headers from the source file corresponding to `binary`.
-    fn parse_problem_limits(binary: &Path) -> ProblemLimits {
+    fn parse_limits(binary: &Path) -> ProblemLimits {
         let stem = match binary.file_stem() {
-            Some(s) => s.to_string_lossy(),
+            Some(raw_stem) => raw_stem.to_string_lossy(),
             None => return ProblemLimits::default(),
         };
         let source_file = match Compiler::read_meta(binary) {
@@ -613,7 +555,7 @@ impl Tester {
         }
 
         let file = match File::open(source_file) {
-            Ok(f) => f,
+            Ok(raw_file) => raw_file,
             Err(_) => return ProblemLimits::default(),
         };
         let reader = BufReader::new(file);
@@ -621,11 +563,11 @@ impl Tester {
 
         for line in reader.lines().map_while(Result::ok) {
             if limits.time_limit_ms.is_none() {
-                limits.time_limit_ms = Self::parse_header_limit(&line, "Time Limit:");
+                limits.time_limit_ms = Self::parse_header(&line, "Time Limit:");
             }
             if limits.memory_limit_mb.is_none() {
-                limits.memory_limit_mb = Self::parse_header_limit(&line, "Memory Limit:")
-                    .and_then(|mb| usize::try_from(mb).ok());
+                limits.memory_limit_mb = Self::parse_header(&line, "Memory Limit:")
+                    .and_then(|megabytes| usize::try_from(megabytes).ok());
             }
             if limits.time_limit_ms.is_some() && limits.memory_limit_mb.is_some() {
                 break;
@@ -636,12 +578,12 @@ impl Tester {
     }
 
     /// Extracts the leading unsigned integer immediately following `label` in a comment line.
-    fn parse_header_limit(line: &str, label: &str) -> Option<u64> {
+    fn parse_header(line: &str, label: &str) -> Option<u64> {
         let (_, limit_part) = line.split_once(label)?;
         let num_part: String = limit_part
             .chars()
-            .skip_while(|c| c.is_whitespace())
-            .take_while(|c| c.is_ascii_digit())
+            .skip_while(|ch| ch.is_whitespace())
+            .take_while(|ch| ch.is_ascii_digit())
             .collect();
         num_part.parse::<u64>().ok()
     }
@@ -650,54 +592,23 @@ impl Tester {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::temp::TempDir;
     use std::os::unix::process::ExitStatusExt;
-    use std::path::PathBuf;
     use std::process::ExitStatus;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    /// Temporary directory guard that deletes its directory tree on drop.
-    struct TempWorkspace {
-        /// Filesystem path of the temporary test workspace.
-        path: PathBuf,
-    }
-
-    impl TempWorkspace {
-        /// Creates a uniquely named temporary directory under `std::env::temp_dir()`.
-        fn new(label: &str) -> Self {
-            let unique = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "argonaut_tester_test_{label}_{}_{}",
-                std::process::id(),
-                unique
-            ));
-            fs::create_dir_all(&path).expect("failed to create temp test workspace");
-            Self { path }
-        }
-    }
-
-    impl Drop for TempWorkspace {
-        /// Removes the temporary workspace directory tree.
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-
-    /// Verifies `parse_problem_limits` extracts both time and memory headers from the source file.
+    /// Verifies `parse_limits` extracts both time and memory headers from the source file.
     #[test]
-    fn parse_problem_limits_reads_time_and_memory() {
-        let workspace = TempWorkspace::new("limits");
-        let source = workspace.path.join("problem.cpp");
+    fn header_limits() {
+        let workspace = TempDir::create("limits").expect("create temp dir");
+        let source = workspace.path().join("problem.cpp");
         fs::write(
             &source,
             "/**\n * Problem: A\n * Time Limit: 2500 ms\n * Memory Limit: 256 MB\n */\nint main() {}\n",
         )
-        .expect("failed to write source");
+        .expect("write source");
 
         let binary = ProjectLayout::from_source(&source).binary("problem");
-        let limits = Tester::parse_problem_limits(&binary);
+        let limits = Tester::parse_limits(&binary);
         assert_eq!(
             limits,
             ProblemLimits {
@@ -707,9 +618,9 @@ mod tests {
         );
     }
 
-    /// Verifies `is_memory_limit_exceeded` detects RSS overruns and `std::bad_alloc` failures.
+    /// Verifies `is_mle` detects RSS overruns and `std::bad_alloc` failures.
     #[test]
-    fn memory_limit_classification_checks_rss_and_bad_alloc() {
+    fn mle_classification() {
         let rss_exceeded = ExecutionResult {
             status: ExitStatus::from_raw(0),
             stdout: String::new(),
@@ -719,8 +630,8 @@ mod tests {
             timed_out: false,
             signal: None,
         };
-        assert!(Tester::is_memory_limit_exceeded(&rss_exceeded, Some(256)));
-        assert!(!Tester::is_memory_limit_exceeded(&rss_exceeded, None));
+        assert!(Tester::is_mle(&rss_exceeded, Some(256)));
+        assert!(!Tester::is_mle(&rss_exceeded, None));
 
         let bad_alloc = ExecutionResult {
             status: ExitStatus::from_raw(1 << 8),
@@ -731,6 +642,6 @@ mod tests {
             timed_out: false,
             signal: None,
         };
-        assert!(Tester::is_memory_limit_exceeded(&bad_alloc, Some(256)));
+        assert!(Tester::is_mle(&bad_alloc, Some(256)));
     }
 }

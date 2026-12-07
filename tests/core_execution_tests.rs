@@ -139,7 +139,7 @@ fn formatter_formats_unformatted_cpp_cleanly() {
     assert!(formatted.contains("return 0;"));
 }
 
-/// Verifies `Compiler::build`, `Tester::run_suite`, and `Runner::execute_captured` for both
+/// Verifies `Compiler::build`, `Tester::run_suite`, and `Runner::run_captured` for both
 /// `AC` with stdout exceeding 64 KiB and `WA` when expected output mismatches.
 #[test]
 fn compiler_and_tester_handle_large_output_ac_and_wa() {
@@ -170,8 +170,8 @@ fn compiler_and_tester_handle_large_output_ac_and_wa() {
     let ac_total = Tester::run_suite(&binary).expect("AC run_suite should succeed");
     assert_eq!(ac_total, 1);
 
-    let ac_exec = Runner::execute_captured(&binary, &in_file, RunnerFlags::default())
-        .expect("execute_captured should succeed");
+    let ac_exec = Runner::run_captured(&binary, &in_file, RunnerFlags::default())
+        .expect("run_captured should succeed");
     assert!(ac_exec.status.success());
     assert!(!ac_exec.timed_out);
     assert!(ac_exec.stdout.len() > 65_536);
@@ -220,8 +220,8 @@ fn compiler_and_tester_handle_tle_within_timeout_budget() {
         quiet_meta: true,
         ..RunnerFlags::default()
     };
-    let result = Runner::execute_captured(&binary, &in_file, tle_flags)
-        .expect("execute_captured should reap timed-out process cleanly");
+    let result = Runner::run_captured(&binary, &in_file, tle_flags)
+        .expect("run_captured should reap timed-out process cleanly");
     assert!(result.timed_out);
     assert!(!result.status.success());
 }
@@ -245,14 +245,14 @@ fn compiler_and_tester_handle_rte_cleanly() {
     let tests_run = Tester::run_suite(&binary).expect("RTE run_suite should recover cleanly");
     assert_eq!(tests_run, 1);
 
-    let result = Runner::execute_captured(&binary, &in_file, RunnerFlags::default())
-        .expect("execute_captured should return ExecutionResult on SIGABRT");
+    let result = Runner::run_captured(&binary, &in_file, RunnerFlags::default())
+        .expect("run_captured should return ExecutionResult on SIGABRT");
     assert!(!result.timed_out);
     assert!(!result.status.success());
     assert_eq!(result.signal, Some(libc::SIGABRT));
 }
 
-/// Verifies debug compilation enables ASan/UBSan detection via `Runner::is_sanitizer_binary` and
+/// Verifies debug compilation enables ASan/UBSan detection via `Runner::has_sanitizer` and
 /// executes cleanly under `Tester::run_suite` with a `256 MB` memory limit header without crashing
 /// on `RLIMIT_AS` shadow-memory allocation.
 #[test]
@@ -285,7 +285,7 @@ fn debug_build_with_memory_limit_runs_cleanly_under_sanitizers() {
         Some(sanitizer_compiler),
     );
 
-    assert!(Runner::is_sanitizer_binary(&binary));
+    assert!(Runner::has_sanitizer(&binary));
 
     let tests_run = Tester::run_suite(&binary).expect("ASan debug run_suite should succeed");
     assert_eq!(tests_run, 1);
@@ -298,7 +298,7 @@ fn debug_build_with_memory_limit_runs_cleanly_under_sanitizers() {
         quiet_meta: true,
         ..RunnerFlags::default()
     };
-    let result = Runner::execute_captured(&binary, &in_file, asan_flags)
+    let result = Runner::run_captured(&binary, &in_file, asan_flags)
         .expect("ASan binary should execute without RLIMIT_AS startup crash");
     assert!(result.status.success());
     assert_eq!(result.stdout, "60\n");
