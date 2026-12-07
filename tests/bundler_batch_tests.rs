@@ -354,32 +354,32 @@ fn bundler_execute_bundle_strips_local_when_enabled() {
     assert!(!bundled.contains("#ifdef LOCAL"));
 }
 
-/// Verifies `ProblemListener::generate_short_name` for CodeChef, SPOJ, Luogu, QOJ, and DMOJ URLs.
+/// Verifies `ProblemListener::short_name` for CodeChef, SPOJ, Luogu, QOJ, and DMOJ URLs.
 #[test]
 fn generate_short_name_supports_expanded_judges() {
     assert_eq!(
-        ProblemListener::generate_short_name("https://www.codechef.com/problems/flow001"),
+        ProblemListener::short_name("https://www.codechef.com/problems/flow001"),
         Some("FLOW001".to_string())
     );
     assert_eq!(
-        ProblemListener::generate_short_name("https://www.spoj.com/problems/prime1/"),
+        ProblemListener::short_name("https://www.spoj.com/problems/prime1/"),
         Some("PRIME1".to_string())
     );
     assert_eq!(
-        ProblemListener::generate_short_name("https://www.luogu.com.cn/problem/p1001"),
+        ProblemListener::short_name("https://www.luogu.com.cn/problem/p1001"),
         Some("P1001".to_string())
     );
     assert_eq!(
-        ProblemListener::generate_short_name("https://qoj.ac/problem/1234"),
+        ProblemListener::short_name("https://qoj.ac/problem/1234"),
         Some("1234".to_string())
     );
     assert_eq!(
-        ProblemListener::generate_short_name("https://dmoj.ca/problem/CCC20S1?locale=en"),
+        ProblemListener::short_name("https://dmoj.ca/problem/CCC20S1?locale=en"),
         Some("ccc20s1".to_string())
     );
 }
 
-/// Verifies `ProblemListener::start_with_options` groups a 2-problem batch inside `<group>/<name>/`,
+/// Verifies `ProblemListener::start_with` groups a 2-problem batch inside `<group>/<name>/`,
 /// writes `.argo/tests/<name>/` fixtures, and exits cleanly after problem 2 when
 /// `exit_after_batch` is enabled.
 #[test]
@@ -395,8 +395,7 @@ fn problem_listener_groups_batch_and_exits_after_completion() {
         exit_after_batch: true,
     };
 
-    let server_handle =
-        thread::spawn(move || ProblemListener::start_with_options(options, &config));
+    let server_handle = thread::spawn(move || ProblemListener::start_with(options, &config));
 
     let payload_a = r#"{
         "name": "A. First Task",
