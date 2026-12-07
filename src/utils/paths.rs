@@ -19,7 +19,7 @@ impl ProjectLayout {
     }
 
     /// Derives a layout from the parent directory of `file`, defaulting to `.`.
-    pub fn from_source_file(file: &Path) -> Self {
+    pub fn from_source(file: &Path) -> Self {
         let root = file.parent().unwrap_or_else(|| Path::new("."));
         Self::new(root)
     }
@@ -128,7 +128,7 @@ impl PathUtilities {
     }
 
     /// Collects and deduplicates include search directories from config, CLI flags, environment variables, and local folders.
-    pub fn get_include_dirs(
+    pub fn include_dirs(
         cli_includes: &[String],
         config: &Configuration,
         file: &Path,
@@ -137,7 +137,7 @@ impl PathUtilities {
             .build
             .include_dirs
             .iter()
-            .map(|p| Self::expand_path(p))
+            .map(|path| Self::expand_path(path))
             .collect();
 
         for inc in cli_includes {
@@ -145,7 +145,7 @@ impl PathUtilities {
         }
 
         for var in ["CPATH", "CPLUS_INCLUDE_PATH", "INCLUDE"] {
-            Self::push_env_include_dirs(&mut dirs, var);
+            Self::push_env(&mut dirs, var);
         }
 
         let abs_file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
@@ -167,8 +167,8 @@ impl PathUtilities {
         }
 
         let mut resolved = Vec::new();
-        for d in dirs {
-            let canon = d.canonicalize().unwrap_or(d);
+        for dir in dirs {
+            let canon = dir.canonicalize().unwrap_or(dir);
             if !resolved.contains(&canon) {
                 resolved.push(canon);
             }
@@ -178,7 +178,7 @@ impl PathUtilities {
     }
 
     /// Appends expanded include paths parsed from environment variable `var` into `dirs`.
-    fn push_env_include_dirs(dirs: &mut Vec<PathBuf>, var: &str) {
+    fn push_env(dirs: &mut Vec<PathBuf>, var: &str) {
         let value = match std::env::var(var) {
             Ok(value) => value,
             Err(_) => return,
@@ -204,7 +204,7 @@ impl PathUtilities {
     }
 
     /// Returns the parent directory of `file`, falling back to `.` when absent.
-    pub fn parent_or_default(file: &Path) -> &Path {
+    pub fn parent_dir(file: &Path) -> &Path {
         match file.parent() {
             Some(parent) => parent,
             None => Path::new("."),
@@ -218,7 +218,7 @@ mod tests {
 
     /// Verifies `ProjectLayout::build_meta` places `<stem>.meta.json` under `.argo`.
     #[test]
-    fn build_meta_uses_cache_dir_and_meta_json_extension() {
+    fn meta_path() {
         let layout = ProjectLayout::new("/tmp/sample_problem");
         assert_eq!(
             layout.build_meta("solution"),
@@ -228,7 +228,7 @@ mod tests {
 
     /// Verifies `PathUtilities::expand_path` expands home-relative paths and leaves other paths untouched.
     #[test]
-    fn expand_path_handles_tilde_and_regular_paths() {
+    fn expand_tilde() {
         let expanded = PathUtilities::expand_path("~/include/cp");
         if let Some(base_dirs) = BaseDirs::new() {
             assert_eq!(expanded, base_dirs.home_dir().join("include/cp"));

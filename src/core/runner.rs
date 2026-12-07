@@ -968,7 +968,7 @@ mod tests {
     #[test]
     fn is_sanitizer_binary_uses_metadata_and_byte_fallback() {
         let workspace = TempWorkspace::new("sanitizer_detect");
-        let layout = ProjectLayout::from_source_file(&workspace.path.join("sol.cpp"));
+        let layout = ProjectLayout::from_source(&workspace.path.join("sol.cpp"));
         fs::create_dir_all(layout.cache_dir()).expect("failed to create cache dir");
 
         let binary = layout.binary("sol");

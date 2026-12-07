@@ -47,22 +47,16 @@ impl Ui {
 
     /// Prints a formatted test result row with execution time in milliseconds.
     pub fn test_result(id: &str, code: &str, time_ms: f64, desc: &str) {
-        Self::render_test_result(id, code, time_ms, None, desc);
+        Self::render_result(id, code, time_ms, None, desc);
     }
 
     /// Prints a formatted test result row with execution time and optional peak memory usage.
-    pub fn test_result_with_mem(
-        id: &str,
-        code: &str,
-        time_ms: f64,
-        peak_kb: Option<u64>,
-        desc: &str,
-    ) {
-        Self::render_test_result(id, code, time_ms, peak_kb, desc);
+    pub fn test_metric(id: &str, code: &str, time_ms: f64, peak_kb: Option<u64>, desc: &str) {
+        Self::render_result(id, code, time_ms, peak_kb, desc);
     }
 
     /// Renders a styled test case outcome row with runtime and optional memory metrics.
-    fn render_test_result(id: &str, code: &str, time_ms: f64, peak_kb: Option<u64>, desc: &str) {
+    fn render_result(id: &str, code: &str, time_ms: f64, peak_kb: Option<u64>, desc: &str) {
         let (color_code, color_desc) = Self::style_outcome(code, desc);
         let metrics = Self::format_metrics(time_ms, peak_kb);
 
@@ -98,6 +92,20 @@ impl Ui {
         }
     }
 
+    /// Formats a byte count into a human-readable `B`, `KB`, or `MB` string.
+    pub fn format_bytes(bytes: u64) -> String {
+        const KB: u64 = 1024;
+        const MB: u64 = 1024 * 1024;
+
+        if bytes >= MB {
+            format!("{:.2} MB", bytes as f64 / MB as f64)
+        } else if bytes >= KB {
+            format!("{:.2} KB", bytes as f64 / KB as f64)
+        } else {
+            format!("{} B", bytes)
+        }
+    }
+
     /// Prints a truncated side-by-side comparison of expected and actual test outputs.
     pub fn test_diff(actual: &str, expected: &str) {
         let actual_trunc = Self::truncate(actual.trim(), 100);
@@ -117,12 +125,12 @@ impl Ui {
     }
 
     /// Collapses newlines into ` ↵ ` markers and truncates strings exceeding `max_chars`.
-    fn truncate(s: &str, max_chars: usize) -> String {
-        let mut flat = s.replace('\n', " ↵ ");
+    fn truncate(text: &str, max_chars: usize) -> String {
+        let mut flat = text.replace('\n', " ↵ ");
         if flat.chars().count() > max_chars {
             let end: usize = flat
                 .char_indices()
-                .map(|(i, _)| i)
+                .map(|(idx, _)| idx)
                 .nth(max_chars)
                 .unwrap_or(flat.len());
             flat.truncate(end);
@@ -138,7 +146,7 @@ mod tests {
 
     /// Verifies `format_metrics` omits zero or absent memory and scales KB/MB thresholds.
     #[test]
-    fn format_metrics_handles_memory_thresholds() {
+    fn metrics_thresholds() {
         assert_eq!(Ui::format_metrics(12.345, None), "(12.35 ms)");
         assert_eq!(Ui::format_metrics(12.345, Some(0)), "(12.35 ms)");
         assert_eq!(Ui::format_metrics(12.345, Some(512)), "(12.35 ms, 512 KB)");
@@ -147,5 +155,15 @@ mod tests {
             "(12.35 ms, 1.00 MB)"
         );
         assert_eq!(Ui::format_metrics(1.5, Some(2560)), "(1.50 ms, 2.50 MB)");
+    }
+
+    /// Verifies `format_bytes` scales `B`, `KB`, and `MB` boundaries accurately.
+    #[test]
+    fn byte_formatting() {
+        assert_eq!(Ui::format_bytes(0), "0 B");
+        assert_eq!(Ui::format_bytes(512), "512 B");
+        assert_eq!(Ui::format_bytes(1024), "1.00 KB");
+        assert_eq!(Ui::format_bytes(1536), "1.50 KB");
+        assert_eq!(Ui::format_bytes(1024 * 1024), "1.00 MB");
     }
 }

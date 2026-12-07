@@ -248,7 +248,7 @@ impl Compiler {
         config: &crate::config::settings::Configuration,
     ) -> Result<()> {
         let std_version = std_override.unwrap_or(config.build.std);
-        let directories = PathUtilities::get_include_dirs(cli_includes, config, file);
+        let directories = PathUtilities::include_dirs(cli_includes, config, file);
         let pch_enabled = pch_override.unwrap_or(config.build.pch);
 
         Self::print_metadata("Release Build", file, &config.build.compiler, std_version);
@@ -287,7 +287,7 @@ impl Compiler {
         config: &crate::config::settings::Configuration,
     ) -> Result<()> {
         let std_version = std_override.unwrap_or(config.build.std);
-        let directories = PathUtilities::get_include_dirs(cli_includes, config, file);
+        let directories = PathUtilities::include_dirs(cli_includes, config, file);
         let pch_enabled = pch_override.unwrap_or(config.build.pch);
         static EMPTY: &str = "";
 
@@ -343,7 +343,7 @@ impl Compiler {
         }
 
         let std_version = options.std.unwrap_or(config.build.std);
-        let directories = PathUtilities::get_include_dirs(options.include_dirs, config, file);
+        let directories = PathUtilities::include_dirs(options.include_dirs, config, file);
 
         Ui::section("Assembly Peek");
         Ui::meta("source", file.display());
@@ -876,7 +876,7 @@ impl Compiler {
         config: &crate::config::settings::Configuration,
     ) -> Result<PathBuf> {
         if Self::is_compilable_source(path) {
-            let include_dirs = PathUtilities::get_include_dirs(&[], config, path);
+            let include_dirs = PathUtilities::include_dirs(&[], config, path);
             let args = BuildArguments::new()
                 .file(path)
                 .includes(&include_dirs)
@@ -936,7 +936,7 @@ impl Compiler {
 
     /// Ensures the `.argo` cache directory exists beside `file` and returns its path.
     fn setup_cache(file: &Path) -> Result<PathBuf> {
-        let layout = ProjectLayout::from_source_file(file);
+        let layout = ProjectLayout::from_source(file);
         let directory = layout.cache_dir();
         if !directory.exists() {
             match Self::create_directory(&directory) {
@@ -949,7 +949,7 @@ impl Compiler {
 
     /// Returns the expected `.argo/<stem>.out` binary path for `file`.
     pub fn binary_path(file: &Path) -> PathBuf {
-        let layout = ProjectLayout::from_source_file(file);
+        let layout = ProjectLayout::from_source(file);
         let file_stem = file.file_stem().unwrap_or_default().to_string_lossy();
         layout.binary(&file_stem)
     }
@@ -1099,7 +1099,7 @@ impl Compiler {
     /// Writes `BuildMetadata` JSON for `args` into `.argo/<stem>.meta.json`.
     pub fn write_build_meta(args: &BuildArguments, sanitizers: bool) -> Result<()> {
         let stem = args.file.file_stem().unwrap_or_default().to_string_lossy();
-        let layout = ProjectLayout::from_source_file(&args.file);
+        let layout = ProjectLayout::from_source(&args.file);
         let meta_path = layout.build_meta(&stem);
 
         if let Some(parent) = meta_path.parent() {
@@ -1176,7 +1176,7 @@ impl Compiler {
     /// Executes `command` either with diagnostic file logging or direct terminal output.
     fn run_build_command(command: &mut Command, args: &BuildArguments) -> Result<()> {
         if args.log_file {
-            let layout = ProjectLayout::from_source_file(&args.file);
+            let layout = ProjectLayout::from_source(&args.file);
             let target = args.file.file_stem().unwrap_or_default().to_string_lossy();
             let error_file = layout.error_log(&target);
             Self::logged_execution(command, &args.compiler_cmd, &error_file)
@@ -1760,7 +1760,7 @@ mod tests {
         let source = workspace.path.join("solution.cpp");
         fs::write(&source, "int main() { return 0; }\n").expect("failed to write source");
 
-        let binary = ProjectLayout::from_source_file(&source).binary("solution");
+        let binary = ProjectLayout::from_source(&source).binary("solution");
         let args = BuildArguments::new()
             .file(&source)
             .includes(&[workspace.path.join("include")])
@@ -1792,7 +1792,7 @@ mod tests {
         let source = workspace.path.join("solve.cpp");
         fs::write(&source, "int main() { return 0; }\n").expect("failed to write source");
 
-        let layout = ProjectLayout::from_source_file(&source);
+        let layout = ProjectLayout::from_source(&source);
         fs::create_dir_all(layout.cache_dir()).expect("failed to create cache dir");
         let binary = layout.binary("solve");
         fs::write(&binary, "binary").expect("failed to write binary");

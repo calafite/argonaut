@@ -1,7 +1,7 @@
+use crate::utils::process::ProcessUtil;
 use anyhow::{Context, Result};
-use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Specification for a supported system clipboard utility.
@@ -43,7 +43,7 @@ impl Clipboard {
         let mut failures = Vec::new();
 
         for tool in &CLIPBOARD_TOOLS {
-            let executable = match Self::resolve_on_path(tool.name) {
+            let executable = match ProcessUtil::find_binary(tool.name) {
                 Some(path) => path,
                 None => continue,
             };
@@ -69,13 +69,14 @@ impl Clipboard {
 
     /// Spawns `executable` with `args`, pipes `text` into stdin, and verifies zero exit status.
     fn run_tool(executable: &Path, args: &[&str], text: &str) -> Result<()> {
+        let spawn_err = || format!("failed to spawn {}", executable.display());
         let mut child = Command::new(executable)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .with_context(|| format!("failed to spawn {}", executable.display()))?;
+            .with_context(spawn_err)?;
 
         let write_result = match child.stdin.take() {
             Some(mut stdin) => stdin
@@ -84,9 +85,8 @@ impl Clipboard {
             None => Err(std::io::Error::other("missing piped stdin handle")),
         };
 
-        let status = child
-            .wait()
-            .with_context(|| format!("failed waiting for {}", executable.display()))?;
+        let wait_err = || format!("failed waiting for {}", executable.display());
+        let status = child.wait().with_context(wait_err)?;
 
         if let Err(err) = write_result {
             return Err(err).context("failed writing text to clipboard stdin");
@@ -97,37 +97,5 @@ impl Clipboard {
         }
 
         Ok(())
-    }
-
-    /// Searches `PATH` for an executable file named `tool_name`.
-    fn resolve_on_path(tool_name: &str) -> Option<PathBuf> {
-        let path_env = std::env::var_os("PATH")?;
-        for dir in std::env::split_paths(&path_env) {
-            let candidate = dir.join(tool_name);
-            if Self::is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-        None
-    }
-
-    /// Returns `true` when `path` exists, is a regular file, and carries executable permissions.
-    fn is_executable_file(path: &Path) -> bool {
-        let meta = match fs::metadata(path) {
-            Ok(meta) => meta,
-            Err(_) => return false,
-        };
-        if !meta.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode() & 0o111 != 0
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
     }
 }

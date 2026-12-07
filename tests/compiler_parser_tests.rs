@@ -254,7 +254,7 @@ fn build_metadata_round_trip_and_binary_staleness() {
 
     Compiler::write_build_meta(&args, true).expect("writing build metadata should succeed");
 
-    let layout = ProjectLayout::from_source_file(&source);
+    let layout = ProjectLayout::from_source(&source);
     let binary = layout.binary("sol");
     let meta: BuildMetadata =
         Compiler::read_build_meta(&binary).expect("reading build metadata should succeed");

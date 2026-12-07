@@ -127,7 +127,7 @@ impl Bundler {
         options: BundleOptions,
         config: &Configuration,
     ) -> Result<()> {
-        let directories = PathUtilities::get_include_dirs(&options.include_dirs, config, file);
+        let directories = PathUtilities::include_dirs(&options.include_dirs, config, file);
 
         Ui::section("Bundler");
         Ui::meta("source", file.display());

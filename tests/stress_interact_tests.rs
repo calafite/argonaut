@@ -48,7 +48,7 @@ impl Drop for TempWorkspace {
 /// Returns the `.argo/tests/<stem>` directory path for a source file in a workspace.
 fn tests_dir_for_source(source: &Path) -> PathBuf {
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-    ProjectLayout::from_source_file(source).tests_dir(&stem)
+    ProjectLayout::from_source(source).tests_dir(&stem)
 }
 
 /// Verifies `StressTester::run_stress` passes all 8 trials when solution matches brute output.
