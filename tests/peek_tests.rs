@@ -1,40 +1,11 @@
+mod common;
+
 use argonaut::config::settings::Configuration;
 use argonaut::core::compiler::{Compiler, PeekOptions};
+use common::TempWorkspace;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Monotonic counter ensuring unique temporary directory names across parallel tests.
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary workspace directory created under `std::env::temp_dir()` and deleted on drop.
-struct TempWorkspace {
-    /// Filesystem path of the temporary workspace directory.
-    path: PathBuf,
-}
-
-impl TempWorkspace {
-    /// Creates a uniquely named temporary directory prefixed with `prefix`.
-    fn new(prefix: &str) -> Self {
-        let pid = std::process::id();
-        loop {
-            let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let candidate = std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}"));
-            if !candidate.exists() {
-                fs::create_dir_all(&candidate).expect("failed to create temporary test workspace");
-                return Self { path: candidate };
-            }
-        }
-    }
-}
-
-impl Drop for TempWorkspace {
-    /// Recursively removes the temporary workspace directory on scope exit.
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 /// Checks whether an external CLI executable is available on `PATH`.
 fn has_tool(name: &str, flag: &str) -> bool {

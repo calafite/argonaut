@@ -1,76 +1,11 @@
+mod common;
+
 use argonaut::bundler::comment::strip_comments;
 use argonaut::bundler::minify::Minifier;
 use argonaut::bundler::{BundleStrategyKind, Bundler};
 use argonaut::config::settings::Configuration;
+use common::{TempWorkspace, compile_run};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Counter used to guarantee unique temporary directory paths across concurrent tests.
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary workspace directory created under `std::env::temp_dir()` and removed on drop.
-struct TempWorkspace {
-    /// Filesystem path of the temporary workspace directory.
-    path: PathBuf,
-}
-
-impl TempWorkspace {
-    /// Creates a uniquely named temporary directory prefixed with `prefix`.
-    fn new(prefix: &str) -> Self {
-        let pid = std::process::id();
-        loop {
-            let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let candidate = std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}"));
-            if !candidate.exists() {
-                fs::create_dir_all(&candidate).expect("failed to create temporary test workspace");
-                return Self { path: candidate };
-            }
-        }
-    }
-}
-
-impl Drop for TempWorkspace {
-    /// Recursively removes the temporary workspace directory on scope exit.
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-/// Writes `source` into `dir/<stem>.cpp`, compiles it with `g++ -std=c++20`, executes the
-/// resulting binary, and returns its captured standard output.
-fn compile_and_run_cpp(dir: &Path, stem: &str, source: &str) -> String {
-    let source_path = dir.join(format!("{stem}.cpp"));
-    let binary_path = dir.join(format!("{stem}.out"));
-    fs::write(&source_path, source).expect("failed to write C++ test source");
-
-    let compile = Command::new("g++")
-        .arg("-std=c++20")
-        .arg(&source_path)
-        .arg("-o")
-        .arg(&binary_path)
-        .output()
-        .expect("failed to invoke g++");
-    assert!(
-        compile.status.success(),
-        "g++ failed to compile {stem}:\nstdout:\n{}\nstderr:\n{}\nsource:\n{}",
-        String::from_utf8_lossy(&compile.stdout),
-        String::from_utf8_lossy(&compile.stderr),
-        source
-    );
-
-    let run = Command::new(&binary_path)
-        .output()
-        .expect("failed to run compiled C++ test binary");
-    assert!(
-        run.status.success(),
-        "compiled binary {stem} exited with failure:\nstderr:\n{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-
-    String::from_utf8_lossy(&run.stdout).into_owned()
-}
 
 /// Verifies `strip_comments` removes line and block comments while preserving escaped quotes,
 /// C++14 digit separators, prefixed character literals, and C++11 raw strings.
@@ -160,7 +95,7 @@ fn minifier_preserves_tokens_prevents_collisions_and_runs_end_to_end() {
     assert!(minified.contains("- -"));
     assert!(minified.contains("< ::std::string>"));
 
-    let stdout = compile_and_run_cpp(&workspace.path, "minified_prog", &minified);
+    let stdout = compile_run(&workspace.path, "minified_prog", &minified);
     assert_eq!(stdout, "36|3000000|//keep/*keep*/\n");
 }
 
@@ -249,7 +184,7 @@ fn tree_sitter_bundler_shakes_unused_code_and_compiles_end_to_end() {
     assert!(!bundled.contains("UnusedBox"));
     assert!(!bundled.contains("unused_geom_fn"));
 
-    let stdout = compile_and_run_cpp(&workspace.path, "bundled_ts", &bundled);
+    let stdout = compile_run(&workspace.path, "bundled_ts", &bundled);
     assert_eq!(stdout, "8,6\n");
 }
 

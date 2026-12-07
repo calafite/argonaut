@@ -1,81 +1,14 @@
+mod common;
+
 use argonaut::bundler::{BundleOptions, BundleStrategyKind, Bundler, local_strip::LocalStripper};
 use argonaut::config::settings::Configuration;
 use argonaut::parser::server::{ListenOptions, ProblemListener};
+use common::{CwdGuard, TempWorkspace, compile_run};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
-
-/// Counter used to guarantee unique temporary workspace paths across concurrent tests.
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-/// Process-wide mutex serializing tests that mutate the current working directory.
-static CWD_MUTEX: Mutex<()> = Mutex::new(());
-
-/// RAII temporary workspace directory created under `std::env::temp_dir()` and removed on drop.
-struct TempWorkspace {
-    /// Filesystem path of the temporary workspace directory.
-    path: PathBuf,
-}
-
-impl TempWorkspace {
-    /// Creates a uniquely named temporary directory prefixed with `prefix`.
-    fn new(prefix: &str) -> Self {
-        let pid = std::process::id();
-        loop {
-            let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let candidate = std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}"));
-            if !candidate.exists() {
-                fs::create_dir_all(&candidate).expect("failed to create temporary test workspace");
-                return Self { path: candidate };
-            }
-        }
-    }
-}
-
-impl Drop for TempWorkspace {
-    /// Recursively removes the temporary workspace directory on scope exit.
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-/// RAII guard that acquires `CWD_MUTEX`, switches to a target directory, and restores the
-/// original working directory on drop before releasing the lock.
-struct CwdGuard {
-    /// Original working directory captured before switching.
-    original_dir: PathBuf,
-    /// Mutex guard kept alive until after the original working directory is restored.
-    _lock: MutexGuard<'static, ()>,
-}
-
-impl CwdGuard {
-    /// Acquires the working-directory lock and sets the process current directory to `target`.
-    fn enter(target: &Path) -> Self {
-        let lock = match CWD_MUTEX.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let original_dir = std::env::current_dir().expect("failed to query current directory");
-        std::env::set_current_dir(target).expect("failed to switch current directory");
-        Self {
-            original_dir,
-            _lock: lock,
-        }
-    }
-}
-
-impl Drop for CwdGuard {
-    /// Restores the original working directory before dropping the mutex guard.
-    fn drop(&mut self) {
-        let _ = std::env::set_current_dir(&self.original_dir);
-    }
-}
 
 /// Allocates an available ephemeral TCP port on `127.0.0.1`.
 fn reserve_loopback_port() -> u16 {
@@ -127,7 +60,7 @@ fn post_json(port: u16, json_body: &str) -> (u16, String) {
     let code = status_line
         .split_whitespace()
         .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
+        .and_then(|token| token.parse::<u16>().ok())
         .unwrap_or_else(|| panic!("invalid HTTP status line: {status_line:?}\n{response}"));
     (code, response)
 }
@@ -289,29 +222,8 @@ fn strip_local_output_compiles_with_gpp_without_local_define() {
     );
 
     let stripped = LocalStripper::strip_local(source);
-    let cpp_path = workspace.path.join("stripped.cpp");
-    let bin_path = workspace.path.join("stripped.out");
-    fs::write(&cpp_path, &stripped).expect("failed to write stripped C++ file");
-
-    let compile = Command::new("g++")
-        .arg("-std=c++20")
-        .arg(&cpp_path)
-        .arg("-o")
-        .arg(&bin_path)
-        .output()
-        .expect("failed to invoke g++");
-    assert!(
-        compile.status.success(),
-        "g++ failed to compile stripped output:\n{}\n{}",
-        String::from_utf8_lossy(&compile.stderr),
-        stripped
-    );
-
-    let run = Command::new(&bin_path)
-        .output()
-        .expect("failed to execute compiled binary");
-    assert!(run.status.success());
-    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42:1");
+    let stdout = compile_run(&workspace.path, "stripped", &stripped);
+    assert_eq!(stdout.trim(), "42:1");
 }
 
 /// Verifies `Bundler::execute_bundle` applies `--strip-local` before writing the bundled file.

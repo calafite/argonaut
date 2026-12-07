@@ -1,3 +1,5 @@
+mod common;
+
 use argonaut::cli::app::{CaseSubcommand, Cli, Commands};
 use argonaut::config::settings::Configuration;
 use argonaut::core::cases::CaseManager;
@@ -6,76 +8,10 @@ use argonaut::core::runner::{Runner, RunnerFlags};
 use argonaut::core::tester::{SuiteSummary, TestOptions, Tester};
 use argonaut::utils::paths::ProjectLayout;
 use clap::Parser;
+use common::{CwdGuard, TempWorkspace};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
-
-/// Monotonic counter ensuring unique temporary workspace paths across concurrent tests.
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-/// Process-wide mutex serializing tests that temporarily change the working directory.
-static CWD_MUTEX: Mutex<()> = Mutex::new(());
-
-/// RAII temporary directory created under `std::env::temp_dir()` and removed on drop.
-struct TempWorkspace {
-    /// Filesystem path of the temporary workspace directory.
-    path: PathBuf,
-}
-
-impl TempWorkspace {
-    /// Creates a uniquely named temporary workspace directory prefixed with `prefix`.
-    fn new(prefix: &str) -> Self {
-        let pid = std::process::id();
-        loop {
-            let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let candidate = std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}"));
-            if !candidate.exists() {
-                fs::create_dir_all(&candidate).expect("failed to create temporary test workspace");
-                return Self { path: candidate };
-            }
-        }
-    }
-}
-
-impl Drop for TempWorkspace {
-    /// Recursively removes the temporary workspace directory on scope exit.
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-/// RAII guard switching the working directory to a temporary workspace and restoring it on drop.
-struct CwdGuard {
-    /// Working directory active prior to entering the guard.
-    original_dir: PathBuf,
-    /// Mutex guard held until the original working directory is restored.
-    _lock: MutexGuard<'static, ()>,
-}
-
-impl CwdGuard {
-    /// Acquires `CWD_MUTEX` and switches the process working directory to `target`.
-    fn enter(target: &Path) -> Self {
-        let lock = match CWD_MUTEX.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let original_dir = std::env::current_dir().expect("failed to read current directory");
-        std::env::set_current_dir(target).expect("failed to switch current directory");
-        Self {
-            original_dir,
-            _lock: lock,
-        }
-    }
-}
-
-impl Drop for CwdGuard {
-    /// Restores the original working directory before releasing `CWD_MUTEX`.
-    fn drop(&mut self) {
-        let _ = std::env::set_current_dir(&self.original_dir);
-    }
-}
 
 /// Writes `source` to `<dir>/<stem>.cpp`, compiles it with `g++` C++20, and returns `(source_path, binary_path, tests_dir)`.
 fn compile_cpp_solution(dir: &Path, stem: &str, source: &str) -> (PathBuf, PathBuf, PathBuf) {

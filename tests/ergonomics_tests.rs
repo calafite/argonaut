@@ -1,40 +1,11 @@
+mod common;
+
 use argonaut::config::settings::{BuildConfig, ConfigManager, Configuration, ScaffoldConfig};
 use argonaut::core::clean::{CleanOptions, Cleaner};
 use argonaut::core::doctor::{Doctor, ToolStatus};
+use common::TempWorkspace;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Monotonic counter ensuring unique temporary directory names across parallel tests.
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary workspace directory created under `std::env::temp_dir()` and removed on drop.
-struct TempWorkspace {
-    /// Filesystem path of the temporary workspace directory.
-    path: PathBuf,
-}
-
-impl TempWorkspace {
-    /// Creates a uniquely named temporary directory prefixed with `prefix`.
-    fn new(prefix: &str) -> Self {
-        let pid = std::process::id();
-        loop {
-            let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let candidate = std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}"));
-            if !candidate.exists() {
-                fs::create_dir_all(&candidate).expect("failed to create temporary test workspace");
-                return Self { path: candidate };
-            }
-        }
-    }
-}
-
-impl Drop for TempWorkspace {
-    /// Recursively removes the temporary workspace directory when the guard leaves scope.
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 /// Populates a sample `.argo` cache directory under `base` with regenerable build files,
 /// `.gitignore`, saved sample tests, and saved profile baselines.
