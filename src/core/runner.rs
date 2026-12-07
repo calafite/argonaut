@@ -114,7 +114,7 @@ impl Runner {
 
     /// Detects whether `binary` was built with AddressSanitizer or UndefinedBehaviorSanitizer.
     pub fn is_sanitizer_binary(binary: &Path) -> bool {
-        if let Some(meta) = Compiler::read_build_meta(binary) {
+        if let Some(meta) = Compiler::read_meta(binary) {
             return meta.sanitizers;
         }
 

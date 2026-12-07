@@ -83,8 +83,8 @@ impl Interactor {
         interact_config: InteractConfig,
         app_config: &Configuration,
     ) -> Result<InteractOutcome> {
-        let sol_bin = Compiler::prepare_executable(&interact_config.solution, app_config)?;
-        let judge_bin = Compiler::prepare_executable(&interact_config.interactor, app_config)?;
+        let sol_bin = Compiler::prepare_exec(&interact_config.solution, app_config)?;
+        let judge_bin = Compiler::prepare_exec(&interact_config.interactor, app_config)?;
 
         let mut sol_cmd = Self::build_solution_command(&sol_bin, interact_config.memory_limit_mb);
         let mut judge_cmd =

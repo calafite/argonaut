@@ -326,7 +326,7 @@ fn execute_test_with_rebuild_recompiles_stale_binary() {
         .set_modified(newer)
         .expect("set newer source mtime");
 
-    assert!(Compiler::is_binary_stale(&binary).is_some());
+    assert!(Compiler::stale_source(&binary).is_some());
 
     let rebuild_options = TestOptions {
         rebuild: true,
@@ -341,7 +341,7 @@ fn execute_test_with_rebuild_recompiles_stale_binary() {
     )
     .expect("execute_test_with_options with rebuild should succeed");
 
-    assert!(Compiler::is_binary_stale(&binary).is_none());
+    assert!(Compiler::stale_source(&binary).is_none());
 
     let after_summary = Tester::run_suite_report(&binary, &TestOptions::default())
         .expect("post-rebuild suite should succeed");

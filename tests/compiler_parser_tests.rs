@@ -161,11 +161,11 @@ fn send_oversized_chunked_post(port: u16) -> (u16, String) {
     read_http_response(&mut stream)
 }
 
-/// Verifies `Compiler::fuzzy_match_candidates` across exact matches, single high-score matches,
+/// Verifies `Compiler::match_candidates` across exact matches, single high-score matches,
 /// multi-candidate clear winners, ambiguous runner-up failures, and below-threshold misses.
 #[test]
 fn fuzzy_match_candidates_covers_exact_clear_ambiguous_and_miss() {
-    let exact = Compiler::fuzzy_match_candidates(
+    let exact = Compiler::match_candidates(
         "alpha",
         vec![
             (PathBuf::from("/tmp/alpha.out"), "alpha".to_string()),
@@ -175,7 +175,7 @@ fn fuzzy_match_candidates_covers_exact_clear_ambiguous_and_miss() {
     .expect("exact match should succeed");
     assert_eq!(exact.0, PathBuf::from("/tmp/alpha.out"));
 
-    let single = Compiler::fuzzy_match_candidates(
+    let single = Compiler::match_candidates(
         "shortst_path",
         vec![(
             PathBuf::from("/tmp/shortest_path.out"),
@@ -185,7 +185,7 @@ fn fuzzy_match_candidates_covers_exact_clear_ambiguous_and_miss() {
     .expect("single high-score match should succeed");
     assert_eq!(single.0, PathBuf::from("/tmp/shortest_path.out"));
 
-    let clear = Compiler::fuzzy_match_candidates(
+    let clear = Compiler::match_candidates(
         "shortest_path",
         vec![
             (
@@ -201,7 +201,7 @@ fn fuzzy_match_candidates_covers_exact_clear_ambiguous_and_miss() {
     .expect("clear winner should succeed");
     assert_eq!(clear.0, PathBuf::from("/tmp/shortest_paths.out"));
 
-    let ambiguous = Compiler::fuzzy_match_candidates(
+    let ambiguous = Compiler::match_candidates(
         "problem_a",
         vec![
             (PathBuf::from("/tmp/problem_1.out"), "problem_1".to_string()),
@@ -211,31 +211,31 @@ fn fuzzy_match_candidates_covers_exact_clear_ambiguous_and_miss() {
     .expect_err("closely scored runner-up should fail with ambiguity error");
     assert!(ambiguous.to_string().contains("Ambiguous target"));
 
-    let miss = Compiler::fuzzy_match_candidates(
+    let miss = Compiler::match_candidates(
         "zzzzzzzz",
         vec![(PathBuf::from("/tmp/alpha.out"), "alpha".to_string())],
     );
     assert!(miss.is_err());
 }
 
-/// Verifies `Compiler::rank_cross_compiler` ranks RISC-V C++ targets in expected order and
+/// Verifies `Compiler::rank_riscv` ranks RISC-V C++ targets in expected order and
 /// returns `None` for non-cross or non-C++ compiler names.
 #[test]
 fn rank_cross_compiler_orders_riscv_and_filters_others() {
-    let r64_linux = Compiler::rank_cross_compiler("riscv64-linux-gnu-g++").unwrap();
-    let r64_elf = Compiler::rank_cross_compiler("riscv64-unknown-elf-g++").unwrap();
-    let r32_linux = Compiler::rank_cross_compiler("riscv32-linux-gnu-g++").unwrap();
-    let r32_elf = Compiler::rank_cross_compiler("riscv32-unknown-elf-g++").unwrap();
+    let r64_linux = Compiler::rank_riscv("riscv64-linux-gnu-g++").unwrap();
+    let r64_elf = Compiler::rank_riscv("riscv64-unknown-elf-g++").unwrap();
+    let r32_linux = Compiler::rank_riscv("riscv32-linux-gnu-g++").unwrap();
+    let r32_elf = Compiler::rank_riscv("riscv32-unknown-elf-g++").unwrap();
 
     assert!(r64_linux > r64_elf);
     assert!(r64_elf > r32_linux);
     assert!(r32_linux > r32_elf);
-    assert_eq!(Compiler::rank_cross_compiler("x86_64-linux-gnu-g++"), None);
-    assert_eq!(Compiler::rank_cross_compiler("riscv64-linux-gnu-gcc"), None);
-    assert_eq!(Compiler::rank_cross_compiler("g++"), None);
+    assert_eq!(Compiler::rank_riscv("x86_64-linux-gnu-g++"), None);
+    assert_eq!(Compiler::rank_riscv("riscv64-linux-gnu-gcc"), None);
+    assert_eq!(Compiler::rank_riscv("g++"), None);
 }
 
-/// Verifies `BuildMetadata` JSON round-trip persistence and `Compiler::is_binary_stale`
+/// Verifies `BuildMetadata` JSON round-trip persistence and `Compiler::stale_source`
 /// timestamp comparison when the source file becomes newer than its compiled binary.
 #[test]
 fn build_metadata_round_trip_and_binary_staleness() {
@@ -252,12 +252,12 @@ fn build_metadata_round_trip_and_binary_staleness() {
         .debug(true)
         .mode("");
 
-    Compiler::write_build_meta(&args, true).expect("writing build metadata should succeed");
+    Compiler::write_meta(&args, true).expect("writing build metadata should succeed");
 
     let layout = ProjectLayout::from_source(&source);
     let binary = layout.binary("sol");
     let meta: BuildMetadata =
-        Compiler::read_build_meta(&binary).expect("reading build metadata should succeed");
+        Compiler::read_meta(&binary).expect("reading build metadata should succeed");
     assert_eq!(meta.source_path, source.canonicalize().unwrap());
     assert_eq!(meta.compiler, "g++");
     assert_eq!(meta.std_version, 20);
@@ -286,7 +286,7 @@ fn build_metadata_round_trip_and_binary_staleness() {
         .unwrap()
         .set_modified(newer)
         .unwrap();
-    assert_eq!(Compiler::is_binary_stale(&binary), None);
+    assert_eq!(Compiler::stale_source(&binary), None);
 
     fs::File::options()
         .write(true)
@@ -295,7 +295,7 @@ fn build_metadata_round_trip_and_binary_staleness() {
         .set_modified(newer + Duration::from_secs(30))
         .unwrap();
     assert_eq!(
-        Compiler::is_binary_stale(&binary),
+        Compiler::stale_source(&binary),
         Some(source.canonicalize().unwrap())
     );
 }

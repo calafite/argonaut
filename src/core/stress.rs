@@ -324,7 +324,7 @@ impl StressTester {
 
     /// Prepares a single source or binary path and inspects it for sanitizer instrumentation.
     fn prepare_binary(path: &Path, app_config: &Configuration) -> Result<PreparedBinary> {
-        let bin_path = Compiler::prepare_executable(path, app_config)?;
+        let bin_path = Compiler::prepare_exec(path, app_config)?;
         let is_sanitizer = Runner::is_sanitizer_binary(&bin_path);
         Ok(PreparedBinary {
             path: bin_path,

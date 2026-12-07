@@ -62,7 +62,7 @@ fn count_assembly_files(dir: &Path) -> usize {
     total
 }
 
-/// Verifies `Compiler::clean_assembly` strips metadata directives while preserving instructions, labels, and data.
+/// Verifies `Compiler::clean_asm` strips metadata directives while preserving instructions, labels, and data.
 #[test]
 fn clean_assembly_strips_metadata_and_collapses_blank_lines() {
     let raw = concat!(
@@ -90,7 +90,7 @@ fn clean_assembly_strips_metadata_and_collapses_blank_lines() {
         "\t.section .note.gnu.property,\"a\"\n",
     );
 
-    let cleaned = Compiler::clean_assembly(raw);
+    let cleaned = Compiler::clean_asm(raw);
 
     assert!(!cleaned.contains(".file"));
     assert!(!cleaned.contains(".loc"));
@@ -112,33 +112,33 @@ fn clean_assembly_strips_metadata_and_collapses_blank_lines() {
     assert!(cleaned.contains("\tret"));
 }
 
-/// Verifies `Compiler::clean_assembly` returns an empty string when given only metadata or whitespace.
+/// Verifies `Compiler::clean_asm` returns an empty string when given only metadata or whitespace.
 #[test]
 fn clean_assembly_handles_empty_and_metadata_only_inputs() {
-    assert_eq!(Compiler::clean_assembly(""), "");
+    assert_eq!(Compiler::clean_asm(""), "");
     assert_eq!(
-        Compiler::clean_assembly("\t.cfi_startproc\n\t.cfi_endproc\n\t.ident\t\"gcc\"\n"),
+        Compiler::clean_asm("\t.cfi_startproc\n\t.cfi_endproc\n\t.ident\t\"gcc\"\n"),
         ""
     );
 }
 
-/// Verifies `Compiler::diff_assembly` and `Compiler::diff_assembly_fallback` handle identical and modified inputs.
+/// Verifies `Compiler::diff_asm` and `Compiler::diff_fallback` handle identical and modified inputs.
 #[test]
 fn diff_assembly_handles_identical_and_modified_inputs() {
     let identical = "main:\n\tmovl\t$0, %eax\n\tret\n";
     assert_eq!(
-        Compiler::diff_assembly(identical, identical, "default", "o3"),
+        Compiler::diff_asm(identical, identical, "default", "o3"),
         ""
     );
     assert_eq!(
-        Compiler::diff_assembly_fallback(identical, identical, "default", "o3"),
+        Compiler::diff_fallback(identical, identical, "default", "o3"),
         ""
     );
 
     let left = "main:\n\tpushq\t%rbp\n\tmovl\t$1, %eax\n\tpopq\t%rbp\n\tret\n";
     let right = "main:\n\tpushq\t%rbp\n\tmovl\t$2, %eax\n\taddl\t$1, %eax\n\tpopq\t%rbp\n\tret\n";
 
-    let sys_diff = Compiler::diff_assembly(left, right, "default", "o3");
+    let sys_diff = Compiler::diff_asm(left, right, "default", "o3");
     assert!(sys_diff.contains("--- default"));
     assert!(sys_diff.contains("+++ o3"));
     assert!(sys_diff.contains("@@"));
@@ -146,7 +146,7 @@ fn diff_assembly_handles_identical_and_modified_inputs() {
     assert!(sys_diff.contains("+\tmovl\t$2, %eax"));
     assert!(sys_diff.contains("+\taddl\t$1, %eax"));
 
-    let fallback_diff = Compiler::diff_assembly_fallback(left, right, "default", "o3");
+    let fallback_diff = Compiler::diff_fallback(left, right, "default", "o3");
     assert!(fallback_diff.contains("--- default"));
     assert!(fallback_diff.contains("+++ o3"));
     assert!(fallback_diff.contains("@@ -1,5 +1,6 @@"));
@@ -158,7 +158,7 @@ fn diff_assembly_handles_identical_and_modified_inputs() {
 /// Verifies pure-Rust LCS diff fallback handles pure insertions at the beginning of empty input and multi-hunk diffs.
 #[test]
 fn diff_assembly_fallback_handles_empty_left_and_multiple_hunks() {
-    let inserted = Compiler::diff_assembly_fallback("", "alpha\nbeta\n", "empty", "new");
+    let inserted = Compiler::diff_fallback("", "alpha\nbeta\n", "empty", "new");
     assert!(inserted.contains("--- empty"));
     assert!(inserted.contains("+++ new"));
     assert!(inserted.contains("@@ -0,0 +1,2 @@"));
@@ -167,7 +167,7 @@ fn diff_assembly_fallback_handles_empty_left_and_multiple_hunks() {
 
     let left = "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\nL11\nL12\n";
     let right = "L1\nX2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\nX11\nL12\n";
-    let multi = Compiler::diff_assembly_fallback(left, right, "left", "right");
+    let multi = Compiler::diff_fallback(left, right, "left", "right");
     assert_eq!(multi.matches("@@").count(), 4);
     assert!(multi.contains("-L2"));
     assert!(multi.contains("+X2"));
@@ -175,7 +175,7 @@ fn diff_assembly_fallback_handles_empty_left_and_multiple_hunks() {
     assert!(multi.contains("+X11"));
 }
 
-/// Verifies `Compiler::execute_peek_with_options` with `--clean` and `--demangle` strips CFI directives and demangles symbols.
+/// Verifies `Compiler::peek_with` with `--clean` and `--demangle` strips CFI directives and demangles symbols.
 #[test]
 fn execute_peek_with_options_clean_and_demangle_integration() {
     if !has_tool("g++", "--version") {
@@ -206,8 +206,7 @@ fn execute_peek_with_options_clean_and_demangle_integration() {
         ..PeekOptions::default()
     };
 
-    Compiler::execute_peek_with_options(&source, options, &config)
-        .expect("execute_peek_with_options should succeed");
+    Compiler::peek_with(&source, options, &config).expect("peek_with should succeed");
 
     let asm = fs::read_to_string(&out_asm).expect("failed to read generated assembly");
     assert!(!asm.contains(".cfi_"));
@@ -220,7 +219,7 @@ fn execute_peek_with_options_clean_and_demangle_integration() {
     }
 }
 
-/// Verifies `Compiler::execute_peek_with_options` with `--compare o3` diffs modes without leaving `.s` files in workspace.
+/// Verifies `Compiler::peek_with` with `--compare o3` diffs modes without leaving `.s` files in workspace.
 #[test]
 fn execute_peek_with_options_compare_o3_leaves_no_stray_assembly_files() {
     if !has_tool("g++", "--version") {
@@ -255,8 +254,7 @@ fn execute_peek_with_options_compare_o3_leaves_no_stray_assembly_files() {
         ..PeekOptions::default()
     };
 
-    Compiler::execute_peek_with_options(&source, options, &config)
-        .expect("compare peek mode should succeed");
+    Compiler::peek_with(&source, options, &config).expect("compare peek mode should succeed");
 
     assert_eq!(
         count_assembly_files(&workspace.path),

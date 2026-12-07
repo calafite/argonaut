@@ -285,7 +285,7 @@ impl BuildArgs {
     /// Executes the `build` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
         let pch_override = resolve_pch_override(self.pch, self.no_pch);
-        Compiler::execute_build_with_pch(
+        Compiler::build_with(
             &self.file,
             &self.include_dirs,
             self.std,
@@ -324,7 +324,7 @@ impl DebugArgs {
     /// Executes the `debug` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
         let pch_override = resolve_pch_override(self.pch, self.no_pch);
-        Compiler::execute_debug_with_pch(
+        Compiler::debug_with(
             &self.file,
             &self.include_dirs,
             self.std,
@@ -534,7 +534,7 @@ impl PeekArgs {
             std: self.std,
             mode: self.mode.as_deref(),
         };
-        Compiler::execute_peek_with_options(&self.file, options, config)
+        Compiler::peek_with(&self.file, options, config)
     }
 }
 
