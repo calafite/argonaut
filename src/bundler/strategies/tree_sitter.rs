@@ -1,9 +1,10 @@
 use super::super::*;
 use super::BundleStrategy;
 use crate::bundler::comment::strip_comments;
+use crate::bundler::lexer::LexUtil;
 use crate::bundler::resolver::{Resolver, parse_include};
 use anyhow::{Context, Result};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tree_sitter::{Node, Parser};
@@ -62,29 +63,29 @@ impl TreeSitterShaker {
         resolver: &Resolver,
         parser: &mut Parser,
     ) -> Result<()> {
-        let canon = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-        if !self.visited_files.insert(canon.clone()) {
+        let full_path = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        if !self.visited_files.insert(full_path.clone()) {
             return Ok(());
         }
 
-        let source_bytes = match fs::read(&canon) {
+        let source = match fs::read(&full_path) {
             Ok(bytes) => bytes,
             Err(err) => {
-                let closure = || format!("Failed to read header: {}", canon.display());
-                return Err(err).with_context(closure);
+                let read_err = || format!("Failed to read header: {}", full_path.display());
+                return Err(err).with_context(read_err);
             }
         };
 
         let tree = parser
-            .parse(&source_bytes, None)
+            .parse(&source, None)
             .context("Tree sitter failed to build syntax tree")?;
 
         let mut current_ns = Vec::new();
         self.extract_blocks(
             tree.root_node(),
-            &source_bytes,
+            &source,
             resolver,
-            &canon,
+            &full_path,
             parser,
             &mut current_ns,
         )?;
@@ -98,7 +99,7 @@ impl TreeSitterShaker {
         node: Node<'a>,
         source: &[u8],
         resolver: &Resolver,
-        canon: &Path,
+        full_path: &Path,
         parser: &mut Parser,
         current_ns: &mut Vec<String>,
     ) -> Result<()> {
@@ -107,19 +108,19 @@ impl TreeSitterShaker {
             if !child.is_named() || child.kind() == "comment" {
                 continue;
             }
-            self.extract_child_block(child, source, resolver, canon, parser, current_ns)?;
+            self.extract_child(child, source, resolver, full_path, parser, current_ns)?;
         }
         Ok(())
     }
 
     /// Processes a single named non-comment AST child, descending into namespaces and
     /// `#ifndef`/`#define` include guards or recording a [`CodeBlock`].
-    fn extract_child_block<'a>(
+    fn extract_child<'a>(
         &mut self,
         child: Node<'a>,
         source: &[u8],
         resolver: &Resolver,
-        canon: &Path,
+        full_path: &Path,
         parser: &mut Parser,
         current_ns: &mut Vec<String>,
     ) -> Result<()> {
@@ -133,28 +134,28 @@ impl TreeSitterShaker {
 
             if let Some(body) = child.child_by_field_name("body") {
                 current_ns.push(name);
-                self.extract_blocks(body, source, resolver, canon, parser, current_ns)?;
+                self.extract_blocks(body, source, resolver, full_path, parser, current_ns)?;
                 current_ns.pop();
             }
             return Ok(());
         }
 
         let guard_def = if kind == "preproc_ifdef" {
-            BundleUtilities::is_include_guard(child, source)
+            BundleUtilities::include_guard(child, source)
         } else {
             None
         };
         if let Some(guard_def) = guard_def {
-            let guard_name_id = child.child_by_field_name("name").map(|node| node.id());
+            let guard_id = child.child_by_field_name("name").map(|node| node.id());
             let mut inner_cursor = child.walk();
             for inner in child.children(&mut inner_cursor) {
                 if !inner.is_named() || inner.kind() == "comment" {
                     continue;
                 }
-                if guard_name_id == Some(inner.id()) || inner.id() == guard_def.id() {
+                if guard_id == Some(inner.id()) || inner.id() == guard_def.id() {
                     continue;
                 }
-                self.extract_child_block(inner, source, resolver, canon, parser, current_ns)?;
+                self.extract_child(inner, source, resolver, full_path, parser, current_ns)?;
             }
             return Ok(());
         }
@@ -162,10 +163,10 @@ impl TreeSitterShaker {
         let mut end_byte = child.end_byte();
         let mut next_node = child.next_sibling();
 
-        while let Some(n_node) = next_node {
-            if !n_node.is_named() && n_node.kind() == ";" {
-                end_byte = n_node.end_byte();
-                next_node = n_node.next_sibling();
+        while let Some(sibling) = next_node {
+            if !sibling.is_named() && sibling.kind() == ";" {
+                end_byte = sibling.end_byte();
+                next_node = sibling.next_sibling();
             } else {
                 break;
             }
@@ -180,7 +181,7 @@ impl TreeSitterShaker {
         }
 
         if let Some(include) = parse_include(block_text) {
-            if let Some(resolved) = resolver.resolve(&include, canon) {
+            if let Some(resolved) = resolver.resolve(&include, full_path) {
                 self.collect_header(&resolved, resolver, parser)?;
             } else {
                 let formatted = BundleUtilities::format_include(&include.path, include.is_quote);
@@ -191,7 +192,7 @@ impl TreeSitterShaker {
 
         let macro_def = kind == "preproc_def" || kind == "preproc_function_def";
         let always_keep = kind.starts_with("preproc_") || kind == "using_declaration";
-        let is_operator = BundleUtilities::is_operator_node(child);
+        let is_operator = BundleUtilities::has_operator(child);
 
         let defined = BundleUtilities::declared_symbols(child, source);
         let referenced = BundleUtilities::referenced_symbols(child, source);
@@ -255,22 +256,30 @@ impl TreeSitterShaker {
         Ok(alive)
     }
 
-    /// Performs BFS reachability and a fixed-point pass for `operator` overloads referencing
-    /// retained library-defined types, returning `(alive_symbols, kept_operator_indices)`.
+    /// Performs BFS reachability using a pre-indexed `symbol_map` and a fixed-point pass for
+    /// `operator` overloads referencing retained library-defined types, returning
+    /// `(alive_symbols, kept_operator_indices)`.
     fn tree_shake(&self, mut alive: HashSet<String>) -> (HashSet<String>, HashSet<usize>) {
-        let library_defined: HashSet<String> = self
-            .library_blocks
-            .iter()
-            .flat_map(|block| block.defined_symbols.iter().cloned())
-            .collect();
+        let mut symbol_map: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, block) in self.library_blocks.iter().enumerate() {
+            for symbol in &block.defined_symbols {
+                symbol_map.entry(symbol.clone()).or_default().push(idx);
+            }
+        }
 
-        let mut kept_operators = HashSet::new();
+        let mut kept_ops = HashSet::new();
+        let mut seen_blocks = vec![false; self.library_blocks.len()];
         let mut queue: VecDeque<String> = alive.iter().cloned().collect();
 
         loop {
             while let Some(symbol) = queue.pop_front() {
-                for block in &self.library_blocks {
-                    if block.defined_symbols.contains(&symbol) {
+                if let Some(indices) = symbol_map.get(&symbol) {
+                    for &idx in indices {
+                        if seen_blocks[idx] {
+                            continue;
+                        }
+                        seen_blocks[idx] = true;
+                        let block = &self.library_blocks[idx];
                         for reference in &block.referenced_symbols {
                             if alive.insert(reference.clone()) {
                                 queue.push_back(reference.clone());
@@ -280,9 +289,9 @@ impl TreeSitterShaker {
                 }
             }
 
-            let mut added_operator = false;
+            let mut added_op = false;
             for (idx, block) in self.library_blocks.iter().enumerate() {
-                if !block.is_operator || kept_operators.contains(&idx) {
+                if !block.is_operator || kept_ops.contains(&idx) {
                     continue;
                 }
 
@@ -290,13 +299,13 @@ impl TreeSitterShaker {
                     .defined_symbols
                     .iter()
                     .any(|symbol| alive.contains(symbol));
-                let references_alive_lib_type = block.referenced_symbols.iter().any(|reference| {
-                    alive.contains(reference) && library_defined.contains(reference)
+                let refs_lib = block.referenced_symbols.iter().any(|reference| {
+                    alive.contains(reference) && symbol_map.contains_key(reference)
                 });
 
-                if defined_alive || references_alive_lib_type {
-                    kept_operators.insert(idx);
-                    added_operator = true;
+                if defined_alive || refs_lib {
+                    kept_ops.insert(idx);
+                    added_op = true;
                     for reference in &block.referenced_symbols {
                         if alive.insert(reference.clone()) {
                             queue.push_back(reference.clone());
@@ -305,12 +314,12 @@ impl TreeSitterShaker {
                 }
             }
 
-            if !added_operator {
+            if !added_op {
                 break;
             }
         }
 
-        (alive, kept_operators)
+        (alive, kept_ops)
     }
 
     /// Reassembles hoisted system headers, retained library blocks grouped by namespace, and the
@@ -319,7 +328,7 @@ impl TreeSitterShaker {
         &self,
         main_lines: &[String],
         alive: &HashSet<String>,
-        kept_operators: &HashSet<usize>,
+        kept_ops: &HashSet<usize>,
     ) -> String {
         let mut output = String::new();
         output
@@ -340,7 +349,7 @@ impl TreeSitterShaker {
 
         for (idx, block) in self.library_blocks.iter().enumerate() {
             let is_alive = block.always_keep
-                || kept_operators.contains(&idx)
+                || kept_ops.contains(&idx)
                 || block
                     .defined_symbols
                     .iter()
@@ -349,10 +358,10 @@ impl TreeSitterShaker {
             if is_alive && !block.raw_text.is_empty() {
                 let target_ns = &block.namespaces;
 
-                let mut common_len = 0;
+                let mut common_len = 0usize;
 
-                for (c, t) in current_ns.iter().zip(target_ns.iter()) {
-                    if c == t {
+                for (curr, target) in current_ns.iter().zip(target_ns.iter()) {
+                    if curr == target {
                         common_len += 1;
                     } else {
                         break;
@@ -364,13 +373,13 @@ impl TreeSitterShaker {
                     output.push_str("}\n");
                 }
 
-                for ns in target_ns.iter().skip(common_len) {
-                    if ns.is_empty() {
+                for space in target_ns.iter().skip(common_len) {
+                    if space.is_empty() {
                         output.push_str("namespace {\n");
                     } else {
-                        output.push_str(&format!("namespace {} {{\n", ns));
+                        output.push_str(&format!("namespace {} {{\n", space));
                     }
-                    current_ns.push(ns.clone());
+                    current_ns.push(space.clone());
                 }
 
                 output.push_str(&block.raw_text);
@@ -422,7 +431,7 @@ impl BundleUtilities {
 
     /// Detects whether `node` is a `#ifndef GUARD ... #define GUARD ... #endif` include guard
     /// without an `#else`/`#elif` branch, returning the matching `preproc_def` node to skip.
-    fn is_include_guard<'a>(node: Node<'a>, source: &[u8]) -> Option<Node<'a>> {
+    fn include_guard<'a>(node: Node<'a>, source: &[u8]) -> Option<Node<'a>> {
         if node.kind() != "preproc_ifdef" {
             return None;
         }
@@ -456,7 +465,7 @@ impl BundleUtilities {
     }
 
     /// Returns `true` when `node` declares or defines an `operator_name` overload.
-    fn is_operator_node(node: Node) -> bool {
+    fn has_operator(node: Node) -> bool {
         match node.kind() {
             "operator_name" => true,
             "template_declaration" => {
@@ -465,26 +474,26 @@ impl BundleUtilities {
                     .filter(|child| {
                         child.kind() != "template_parameter_list" && child.kind() != "template"
                     })
-                    .any(Self::is_operator_node)
+                    .any(Self::has_operator)
             }
             "function_definition" | "declaration" => {
                 let mut cursor = node.walk();
                 node.children_by_field_name("declarator", &mut cursor)
-                    .any(Self::is_operator_node)
+                    .any(Self::has_operator)
             }
             "init_declarator"
             | "function_declarator"
             | "pointer_declarator"
             | "array_declarator" => node
                 .child_by_field_name("declarator")
-                .is_some_and(Self::is_operator_node),
+                .is_some_and(Self::has_operator),
             "reference_declarator" | "parenthesized_declarator" => {
                 let mut cursor = node.walk();
-                node.named_children(&mut cursor).any(Self::is_operator_node)
+                node.named_children(&mut cursor).any(Self::has_operator)
             }
             "qualified_identifier" | "template_function" | "template_method" => node
                 .child_by_field_name("name")
-                .is_some_and(Self::is_operator_node),
+                .is_some_and(Self::has_operator),
             _ => false,
         }
     }
@@ -550,7 +559,7 @@ impl BundleUtilities {
     fn extract_core(node: Node, source: &[u8]) -> Option<String> {
         match node.kind() {
             "identifier" | "type_identifier" | "field_identifier" | "destructor_name"
-            | "operator_name" => node.utf8_text(source).ok().map(|str| str.to_string()),
+            | "operator_name" => node.utf8_text(source).ok().map(|text| text.to_string()),
             "qualified_identifier" | "template_function" | "template_method" => node
                 .child_by_field_name("name")
                 .and_then(|name| Self::extract_core(name, source)),
@@ -586,27 +595,24 @@ impl BundleUtilities {
 
             if current.kind() == "preproc_arg" {
                 if let Ok(text) = current.utf8_text(source) {
-                    Self::extract_identifiers(text, &mut refs);
+                    Self::extract_idents(text, &mut refs);
                 }
                 continue;
             }
 
             if current.kind() == "operator_name" {
-                if let (false, Ok(text)) = (
-                    Self::is_declared_operator_name(current),
-                    current.utf8_text(source),
-                ) {
+                if let (false, Ok(text)) = (Self::declared_op(current), current.utf8_text(source)) {
                     refs.insert(text.to_string());
                 }
                 continue;
             }
 
             if current.child_count() == 0 {
-                let is_identifier = matches!(
+                let is_ident = matches!(
                     current.kind(),
                     "identifier" | "type_identifier" | "field_identifier" | "namespace_identifier"
                 );
-                if let (true, Ok(text)) = (is_identifier, current.utf8_text(source)) {
+                if let (true, Ok(text)) = (is_ident, current.utf8_text(source)) {
                     refs.insert(text.to_string());
                 }
             } else {
@@ -621,7 +627,7 @@ impl BundleUtilities {
 
     /// Returns `true` when an `operator_name` node sits in a declaration's declarator chain
     /// rather than an explicit call or expression reference.
-    fn is_declared_operator_name(node: Node) -> bool {
+    fn declared_op(node: Node) -> bool {
         let mut child = node;
         while let Some(parent) = child.parent() {
             match parent.kind() {
@@ -664,24 +670,24 @@ impl BundleUtilities {
     }
 
     /// Scans raw preprocessor text `text` for identifier words and inserts them into `refs`.
-    fn extract_identifiers(text: &str, refs: &mut HashSet<String>) {
+    fn extract_idents(text: &str, refs: &mut HashSet<String>) {
         let mut current_word = String::new();
-        for character in text.chars() {
-            if character.is_alphanumeric() || character == UNDERSCORE {
-                current_word.push(character);
+        for ch in text.chars() {
+            if LexUtil::is_ident(ch) {
+                current_word.push(ch);
             } else if !current_word.is_empty() {
-                Self::push_identifier_if_valid(&current_word, refs);
+                Self::push_ident(&current_word, refs);
                 current_word.clear();
             }
         }
 
         if !current_word.is_empty() {
-            Self::push_identifier_if_valid(&current_word, refs);
+            Self::push_ident(&current_word, refs);
         }
     }
 
     /// Inserts `word` into `refs` when it begins with an alphabetic character or underscore.
-    fn push_identifier_if_valid(word: &str, refs: &mut HashSet<String>) {
+    fn push_ident(word: &str, refs: &mut HashSet<String>) {
         match word.chars().next() {
             Some(first) if first.is_alphabetic() || first == UNDERSCORE => {
                 refs.insert(word.to_string());
@@ -801,8 +807,8 @@ mod tests {
         let mut cursor = root.walk();
         let children: Vec<_> = root.named_children(&mut cursor).collect();
         assert_eq!(children.len(), 2);
-        assert!(BundleUtilities::is_include_guard(children[0], source.as_bytes()).is_none());
-        assert!(BundleUtilities::is_operator_node(children[1]));
+        assert!(BundleUtilities::include_guard(children[0], source.as_bytes()).is_none());
+        assert!(BundleUtilities::has_operator(children[1]));
         assert_eq!(
             BundleUtilities::declared_symbols(children[1], source.as_bytes()),
             vec!["operator==".to_string()]

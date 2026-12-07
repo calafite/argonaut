@@ -1,5 +1,5 @@
-/// Maximum delimiter length permitted in a C++11 raw string literal.
-const MAX_RAW_STRING_DELIM: usize = 16;
+use super::lexer::{LexUtil, LiteralState};
+use super::{BACKSLASH, HASH, LINE_BREAK, QUOTE, SINGLE_QUOTE, SLASH, STAR};
 
 /// Lexical state tracked across source lines so preprocessor-like text inside comments or raw
 /// strings is never interpreted as conditional directives.
@@ -26,12 +26,12 @@ enum GuardFrame {
         parent_emitting: bool,
         /// Whether the currently active branch emits lines when `parent_emitting` is `true`.
         branch_emitting: bool,
-        /// Whether the guard opened as `#ifndef LOCAL` / `#if !defined(LOCAL)`.
+        /// Whether the guard opened as `#ifndef LOCAL` or `#if !defined(LOCAL)`.
         initially_negated: bool,
         /// Whether an `#else` branch has already been entered for this guard.
         in_else: bool,
     },
-    /// A non-`LOCAL` `#if`/`#ifdef`/`#ifndef` block emitted verbatim when active.
+    /// A non-`LOCAL` conditional block emitted verbatim when active.
     Other {
         /// Whether the enclosing scope was emitting when this block opened.
         parent_emitting: bool,
@@ -80,16 +80,16 @@ impl LocalStripper {
         let mut stack: Vec<GuardFrame> = Vec::new();
         let mut lex_state = LexState::Normal;
 
-        for raw_line in input.split_inclusive('\n') {
-            let line_body = strip_line_ending(raw_line);
+        for raw_line in input.split_inclusive(LINE_BREAK) {
+            let line_body = strip_ending(raw_line);
             let directive = if lex_state == LexState::Normal {
-                parse_directive(line_body)
+                parse_dir(line_body)
             } else {
                 None
             };
 
             let emit_line = match directive {
-                Some(dir) => apply_directive(dir, raw_line, &mut stack, &mut output),
+                Some(dir) => apply_dir(dir, raw_line, &mut stack, &mut output),
                 None => stack_emitting(&stack),
             };
 
@@ -97,7 +97,7 @@ impl LocalStripper {
                 output.push_str(raw_line);
             }
 
-            advance_lex_state(line_body, &mut lex_state);
+            advance_lex(line_body, &mut lex_state);
         }
 
         output
@@ -111,7 +111,7 @@ fn stack_emitting(stack: &[GuardFrame]) -> bool {
 
 /// Updates `stack` for `directive`, writing synthetic `#if` lines when needed and returning
 /// whether `raw_line` itself should be emitted verbatim.
-fn apply_directive<'a>(
+fn apply_dir<'a>(
     directive: Directive<'a>,
     raw_line: &str,
     stack: &mut Vec<GuardFrame>,
@@ -143,7 +143,7 @@ fn apply_directive<'a>(
         }
         Directive::Elif(cond_tail) => match stack.last_mut() {
             Some(frame @ GuardFrame::Local { .. }) => {
-                let (p_emit, negated) = match *frame {
+                let (parent_emit, negated) = match *frame {
                     GuardFrame::Local {
                         parent_emitting,
                         initially_negated,
@@ -153,22 +153,22 @@ fn apply_directive<'a>(
                 };
                 if negated {
                     *frame = GuardFrame::Local {
-                        parent_emitting: p_emit,
+                        parent_emitting: parent_emit,
                         branch_emitting: false,
                         initially_negated: true,
                         in_else: false,
                     };
                 } else {
-                    if p_emit {
-                        let indent = leading_whitespace(raw_line);
-                        let ending = line_ending_of(raw_line);
+                    if parent_emit {
+                        let indent = leading_ws(raw_line);
+                        let ending = line_ending(raw_line);
                         output.push_str(indent);
                         output.push_str("#if");
                         output.push_str(cond_tail);
                         output.push_str(ending);
                     }
                     *frame = GuardFrame::Other {
-                        parent_emitting: p_emit,
+                        parent_emitting: parent_emit,
                     };
                 }
                 false
@@ -201,16 +201,16 @@ fn apply_directive<'a>(
 }
 
 /// Strips a trailing `\r\n` or `\n` from `raw_line`.
-fn strip_line_ending(raw_line: &str) -> &str {
-    let without_lf = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+fn strip_ending(raw_line: &str) -> &str {
+    let without_lf = raw_line.strip_suffix(LINE_BREAK).unwrap_or(raw_line);
     without_lf.strip_suffix('\r').unwrap_or(without_lf)
 }
 
 /// Returns the trailing `\r\n`, `\n`, or empty slice at the end of `raw_line`.
-fn line_ending_of(raw_line: &str) -> &str {
+fn line_ending(raw_line: &str) -> &str {
     if raw_line.ends_with("\r\n") {
         "\r\n"
-    } else if raw_line.ends_with('\n') {
+    } else if raw_line.ends_with(LINE_BREAK) {
         "\n"
     } else {
         ""
@@ -218,7 +218,7 @@ fn line_ending_of(raw_line: &str) -> &str {
 }
 
 /// Returns the leading horizontal whitespace prefix of `line`.
-fn leading_whitespace(line: &str) -> &str {
+fn leading_ws(line: &str) -> &str {
     let end = line
         .find(|ch: char| !matches!(ch, ' ' | '\t'))
         .unwrap_or(line.len());
@@ -226,7 +226,7 @@ fn leading_whitespace(line: &str) -> &str {
 }
 
 /// Skips leading horizontal whitespace and single-line `/* ... */` comments on a slice.
-fn strip_leading_ws_and_comments(mut slice: &str) -> &str {
+fn strip_ws(mut slice: &str) -> &str {
     loop {
         slice = slice.trim_start_matches([' ', '\t']);
         if let Some(rest) = slice.strip_prefix("/*") {
@@ -243,24 +243,24 @@ fn strip_leading_ws_and_comments(mut slice: &str) -> &str {
 }
 
 /// Parses a single preprocessor directive from `line_body`, if present.
-fn parse_directive(line_body: &str) -> Option<Directive<'_>> {
-    let after_ws = strip_leading_ws_and_comments(line_body);
-    let after_hash = after_ws.strip_prefix('#')?;
-    let after_hash_ws = strip_leading_ws_and_comments(after_hash);
+fn parse_dir(line_body: &str) -> Option<Directive<'_>> {
+    let after_ws = strip_ws(line_body);
+    let after_hash = after_ws.strip_prefix(HASH)?;
+    let hash_rest = strip_ws(after_hash);
 
-    let kw_len = after_hash_ws
-        .find(|ch: char| !is_ident_char(ch))
-        .unwrap_or(after_hash_ws.len());
-    if kw_len == 0 {
+    let word_len = hash_rest
+        .find(|ch: char| !LexUtil::is_ident(ch))
+        .unwrap_or(hash_rest.len());
+    if word_len == 0 {
         return None;
     }
 
-    let keyword = &after_hash_ws[..kw_len];
-    let rest = &after_hash_ws[kw_len..];
+    let keyword = &hash_rest[..word_len];
+    let rest = &hash_rest[word_len..];
 
     match keyword {
         "ifdef" => {
-            let tokens = tokenize_condition(rest);
+            let tokens = tokenize_cond(rest);
             if tokens.as_slice() == ["LOCAL"] {
                 Some(Directive::IfLocal)
             } else {
@@ -268,7 +268,7 @@ fn parse_directive(line_body: &str) -> Option<Directive<'_>> {
             }
         }
         "ifndef" => {
-            let tokens = tokenize_condition(rest);
+            let tokens = tokenize_cond(rest);
             if tokens.as_slice() == ["LOCAL"] {
                 Some(Directive::IfNotLocal)
             } else {
@@ -276,7 +276,7 @@ fn parse_directive(line_body: &str) -> Option<Directive<'_>> {
             }
         }
         "if" => {
-            let tokens = tokenize_condition(rest);
+            let tokens = tokenize_cond(rest);
             match tokens.as_slice() {
                 ["defined", "(", "LOCAL", ")"] | ["defined", "LOCAL"] => Some(Directive::IfLocal),
                 ["!", "defined", "(", "LOCAL", ")"] | ["!", "defined", "LOCAL"] => {
@@ -292,10 +292,10 @@ fn parse_directive(line_body: &str) -> Option<Directive<'_>> {
     }
 }
 
-/// Tokenizes a single-line `#if` / `#ifdef` / `#ifndef` expression while ignoring comments.
-fn tokenize_condition(expr: &str) -> Vec<&str> {
+/// Tokenizes a single-line `#if`, `#ifdef`, or `#ifndef` expression while ignoring comments.
+fn tokenize_cond(expr: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
-    let mut pos = 0;
+    let mut pos = 0usize;
 
     while pos < expr.len() {
         let rest = &expr[pos..];
@@ -326,9 +326,9 @@ fn tokenize_condition(expr: &str) -> Vec<&str> {
             pos = end;
             continue;
         }
-        if is_ident_char(ch) {
+        if LexUtil::is_ident(ch) {
             let len = rest
-                .find(|next: char| !is_ident_char(next))
+                .find(|next: char| !LexUtil::is_ident(next))
                 .unwrap_or(rest.len());
             tokens.push(&expr[pos..pos + len]);
             pos += len;
@@ -343,20 +343,17 @@ fn tokenize_condition(expr: &str) -> Vec<&str> {
 }
 
 /// Advances `state` across every character of `line_body` (without line ending).
-fn advance_lex_state(line_body: &str, state: &mut LexState) {
+fn advance_lex(line_body: &str, state: &mut LexState) {
     if *state == LexState::LineComment {
-        if !line_body.ends_with('\\') {
+        if !line_body.ends_with(BACKSLASH) {
             *state = LexState::Normal;
         }
         return;
     }
 
-    let mut pos = 0;
-    let mut raw_content_start = 0;
-    let mut in_number = false;
-    let mut is_hex = false;
-    let mut in_ident = false;
-    let mut prev_char: Option<char> = None;
+    let mut pos = 0usize;
+    let mut raw_start = 0usize;
+    let mut literal = LiteralState::default();
 
     while pos < line_body.len() {
         let ch = match line_body[pos..].chars().next() {
@@ -368,35 +365,25 @@ fn advance_lex_state(line_body: &str, state: &mut LexState) {
         match state {
             LexState::LineComment => return,
             LexState::BlockComment => {
-                if ch == '*' && line_body[next_pos..].starts_with('/') {
+                if ch == STAR && line_body[next_pos..].starts_with(SLASH) {
                     pos = next_pos + 1;
                     *state = LexState::Normal;
-                    reset_literal_context(
-                        &mut in_number,
-                        &mut is_hex,
-                        &mut in_ident,
-                        &mut prev_char,
-                    );
+                    literal.reset();
                 } else {
                     pos = next_pos;
                 }
             }
             LexState::RawString(closing) => {
-                let matches_closing = next_pos >= raw_content_start + closing.len()
-                    && line_body[raw_content_start..next_pos].ends_with(closing.as_str());
+                let matched = next_pos >= raw_start + closing.len()
+                    && line_body[raw_start..next_pos].ends_with(closing.as_str());
                 pos = next_pos;
-                if matches_closing {
+                if matched {
                     *state = LexState::Normal;
-                    reset_literal_context(
-                        &mut in_number,
-                        &mut is_hex,
-                        &mut in_ident,
-                        &mut prev_char,
-                    );
+                    literal.reset();
                 }
             }
             LexState::Quoted(quote) => {
-                if ch == '\\' {
+                if ch == BACKSLASH {
                     match line_body[next_pos..].chars().next() {
                         Some(escaped) => pos = next_pos + escaped.len_utf8(),
                         None => return,
@@ -404,82 +391,51 @@ fn advance_lex_state(line_body: &str, state: &mut LexState) {
                 } else if ch == *quote {
                     pos = next_pos;
                     *state = LexState::Normal;
-                    reset_literal_context(
-                        &mut in_number,
-                        &mut is_hex,
-                        &mut in_ident,
-                        &mut prev_char,
-                    );
+                    literal.reset();
                 } else {
                     pos = next_pos;
                 }
             }
             LexState::Normal => {
-                let raw_closing = if ch == 'R' && is_raw_string_prefix(&line_body[..pos]) {
-                    try_parse_raw_string_open(line_body, pos)
+                let raw_open = if ch == 'R' && LexUtil::raw_prefix(&line_body[..pos]) {
+                    LexUtil::parse_delim(&line_body[next_pos..])
                 } else {
                     None
                 };
-                if let Some((closing, open_end)) = raw_closing {
-                    raw_content_start = open_end;
-                    pos = open_end;
+                if let Some((closing, used)) = raw_open {
+                    raw_start = next_pos + used;
+                    pos = raw_start;
                     *state = LexState::RawString(closing);
-                    reset_literal_context(
-                        &mut in_number,
-                        &mut is_hex,
-                        &mut in_ident,
-                        &mut prev_char,
-                    );
+                    literal.reset();
                     continue;
                 }
 
-                if ch == '"' {
+                if ch == QUOTE {
                     pos = next_pos;
-                    *state = LexState::Quoted('"');
-                    reset_literal_context(
-                        &mut in_number,
-                        &mut is_hex,
-                        &mut in_ident,
-                        &mut prev_char,
-                    );
-                } else if ch == '\'' {
+                    *state = LexState::Quoted(QUOTE);
+                    literal.reset();
+                } else if ch == SINGLE_QUOTE {
                     pos = next_pos;
-                    if in_number {
-                        prev_char = Some('\'');
+                    if literal.in_number() {
+                        literal.advance(SINGLE_QUOTE);
                     } else {
-                        *state = LexState::Quoted('\'');
-                        reset_literal_context(
-                            &mut in_number,
-                            &mut is_hex,
-                            &mut in_ident,
-                            &mut prev_char,
-                        );
+                        *state = LexState::Quoted(SINGLE_QUOTE);
+                        literal.reset();
                     }
-                } else if ch == '/' && line_body[next_pos..].starts_with('/') {
-                    *state = if line_body.ends_with('\\') {
+                } else if ch == SLASH && line_body[next_pos..].starts_with(SLASH) {
+                    *state = if line_body.ends_with(BACKSLASH) {
                         LexState::LineComment
                     } else {
                         LexState::Normal
                     };
                     return;
-                } else if ch == '/' && line_body[next_pos..].starts_with('*') {
+                } else if ch == SLASH && line_body[next_pos..].starts_with(STAR) {
                     pos = next_pos + 1;
                     *state = LexState::BlockComment;
-                    reset_literal_context(
-                        &mut in_number,
-                        &mut is_hex,
-                        &mut in_ident,
-                        &mut prev_char,
-                    );
+                    literal.reset();
                 } else {
                     pos = next_pos;
-                    advance_literal_context(
-                        ch,
-                        &mut in_number,
-                        &mut is_hex,
-                        &mut in_ident,
-                        &mut prev_char,
-                    );
+                    literal.advance(ch);
                 }
             }
         }
@@ -488,105 +444,4 @@ fn advance_lex_state(line_body: &str, state: &mut LexState) {
     if matches!(*state, LexState::Quoted(_)) {
         *state = LexState::Normal;
     }
-}
-
-/// Resets identifier and numeric literal tracking state after leaving `LexState::Normal`.
-fn reset_literal_context(
-    in_number: &mut bool,
-    is_hex: &mut bool,
-    in_ident: &mut bool,
-    prev_char: &mut Option<char>,
-) {
-    *in_number = false;
-    *is_hex = false;
-    *in_ident = false;
-    *prev_char = None;
-}
-
-/// Updates identifier and numeric literal tracking for an ordinary character in `LexState::Normal`.
-fn advance_literal_context(
-    ch: char,
-    in_number: &mut bool,
-    is_hex: &mut bool,
-    in_ident: &mut bool,
-    prev_char: &mut Option<char>,
-) {
-    if *in_number {
-        if *prev_char == Some('0') && matches!(ch, 'x' | 'X') {
-            *is_hex = true;
-        }
-        let is_exponent_sign = (ch == '+' || ch == '-')
-            && if *is_hex {
-                matches!(*prev_char, Some('p' | 'P'))
-            } else {
-                matches!(*prev_char, Some('e' | 'E'))
-            };
-        let continues_number =
-            ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || is_exponent_sign;
-        if !continues_number {
-            *in_number = false;
-            *is_hex = false;
-        }
-    } else if *in_ident {
-        if !is_ident_char(ch) {
-            *in_ident = false;
-        }
-    } else if ch.is_ascii_digit() {
-        *in_number = true;
-        *is_hex = false;
-    } else if ch.is_ascii_alphabetic() || ch == '_' {
-        *in_ident = true;
-    }
-    *prev_char = Some(ch);
-}
-
-/// Returns `true` if `ch` is valid inside a C++ identifier or numeric literal body.
-fn is_ident_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
-}
-
-/// Returns `true` when the text preceding `'R'` forms a valid raw string literal prefix.
-fn is_raw_string_prefix(before_r: &str) -> bool {
-    let last = match before_r.chars().last() {
-        Some(ch) => ch,
-        None => return true,
-    };
-    if !is_ident_char(last) {
-        return true;
-    }
-
-    for prefix in ["u8", "u", "U", "L"] {
-        if let Some(before) = before_r.strip_suffix(prefix) {
-            return match before.chars().last() {
-                Some(ch) => !is_ident_char(ch),
-                None => true,
-            };
-        }
-    }
-    false
-}
-
-/// Attempts to parse `R"<delim>(` starting at byte offset `r_idx` in `line_body`, returning
-/// `(closing_sequence, byte_offset_after_open_paren)` on success.
-fn try_parse_raw_string_open(line_body: &str, r_idx: usize) -> Option<(String, usize)> {
-    let after_r = &line_body[r_idx + 1..];
-    let after_quote = after_r.strip_prefix('"')?;
-
-    let mut delimiter = String::new();
-    let mut offset = 0;
-
-    for ch in after_quote.chars() {
-        if ch == '(' {
-            let open_end = r_idx + 2 + offset + 1;
-            return Some((format!("){delimiter}\""), open_end));
-        }
-        let invalid_delim = ch.is_whitespace() || matches!(ch, ')' | '\\');
-        if invalid_delim || delimiter.chars().count() >= MAX_RAW_STRING_DELIM {
-            return None;
-        }
-        delimiter.push(ch);
-        offset += ch.len_utf8();
-    }
-
-    None
 }
