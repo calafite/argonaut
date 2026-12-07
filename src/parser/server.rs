@@ -232,7 +232,7 @@ impl ProblemListener {
             _ => cwd,
         };
 
-        let _created = Scaffold::from_parsed_in_dir(&base_dir, &sanitized_name, &payload, config)?;
+        let _created = Scaffold::parsed_dir(&base_dir, &sanitized_name, &payload, config)?;
 
         Tester::save_dir(&base_dir, &sanitized_name, &payload.tests)?;
 

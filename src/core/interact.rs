@@ -59,7 +59,7 @@ pub enum InteractVerdict {
     RuntimeError,
 }
 
-/// Complete execution report returned by [`Interactor::run_interaction`].
+/// Complete execution report returned by [`Interactor::run_interact`].
 #[derive(Debug, Clone)]
 pub struct InteractOutcome {
     /// Classified interactive verdict.
@@ -79,26 +79,26 @@ pub struct Interactor;
 
 impl Interactor {
     /// Prepares binaries, runs the sandboxed solution against the interactor, and returns the outcome.
-    pub fn run_interaction(
+    pub fn run_interact(
         interact_config: InteractConfig,
         app_config: &Configuration,
     ) -> Result<InteractOutcome> {
         let sol_bin = Compiler::prepare_exec(&interact_config.solution, app_config)?;
         let judge_bin = Compiler::prepare_exec(&interact_config.interactor, app_config)?;
 
-        let mut sol_cmd = Self::build_solution_command(&sol_bin, interact_config.memory_limit_mb);
-        let mut judge_cmd =
-            Self::build_interactor_command(&judge_bin, &interact_config.interactor_args);
+        let mut sol_cmd = Self::sol_cmd(&sol_bin, interact_config.memory_limit_mb);
+        let mut judge_cmd = Self::judge_cmd(&judge_bin, &interact_config.interactor_args);
 
-        let mut sol = sol_cmd.spawn().with_context(|| {
-            format!("Failed to spawn solution executable: {}", sol_bin.display())
-        })?;
-        let mut judge = judge_cmd.spawn().with_context(|| {
+        let sol_err = || format!("Failed to spawn solution executable: {}", sol_bin.display());
+        let mut sol = sol_cmd.spawn().with_context(sol_err)?;
+
+        let judge_err = || {
             format!(
                 "Failed to spawn interactor executable: {}",
                 judge_bin.display()
             )
-        })?;
+        };
+        let mut judge = judge_cmd.spawn().with_context(judge_err)?;
 
         let sol_stdin = sol
             .stdin
@@ -129,7 +129,7 @@ impl Interactor {
         let start = Instant::now();
         let transcript = Arc::new(Mutex::new(Vec::new()));
 
-        let sol_to_judge = Self::spawn_relay_thread(
+        let sol_relay = Self::spawn_relay(
             sol_stdout,
             judge_stdin,
             TranscriptSide::Solution,
@@ -137,7 +137,7 @@ impl Interactor {
             interact_config.quiet,
             Arc::clone(&transcript),
         );
-        let judge_to_sol = Self::spawn_relay_thread(
+        let judge_relay = Self::spawn_relay(
             judge_stdout,
             sol_stdin,
             TranscriptSide::Judge,
@@ -146,25 +146,25 @@ impl Interactor {
             Arc::clone(&transcript),
         );
 
-        let sol_err_thread = Runner::drain_pipe(sol_stderr);
-        let judge_err_thread = Runner::drain_pipe(judge_stderr);
+        let sol_drain = Runner::drain_pipe(sol_stderr);
+        let judge_drain = Runner::drain_pipe(judge_stderr);
 
         let limit = Duration::from_millis(interact_config.time_limit_ms);
         let (sol_status, judge_status, timed_out) =
-            Self::wait_for_children(&mut sol, &mut judge, start, limit)?;
+            Self::wait_both(&mut sol, &mut judge, start, limit)?;
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-        sol_to_judge
+        sol_relay
             .join()
             .map_err(|_| anyhow::anyhow!("Solution-to-judge relay thread panicked"))?;
-        judge_to_sol
+        judge_relay
             .join()
             .map_err(|_| anyhow::anyhow!("Judge-to-solution relay thread panicked"))?;
 
-        let sol_err_bytes = sol_err_thread
+        let sol_bytes = sol_drain
             .join()
             .map_err(|_| anyhow::anyhow!("Solution stderr thread panicked"))??;
-        let judge_err_bytes = judge_err_thread
+        let judge_bytes = judge_drain
             .join()
             .map_err(|_| anyhow::anyhow!("Interactor stderr thread panicked"))??;
 
@@ -179,12 +179,12 @@ impl Interactor {
             verdict,
             elapsed_ms,
             transcript: transcript_lines,
-            solution_stderr: String::from_utf8_lossy(&sol_err_bytes).into_owned(),
-            judge_stderr: String::from_utf8_lossy(&judge_err_bytes).into_owned(),
+            solution_stderr: String::from_utf8_lossy(&sol_bytes).into_owned(),
+            judge_stderr: String::from_utf8_lossy(&judge_bytes).into_owned(),
         })
     }
 
-    /// Runs [`Self::run_interaction`], renders verdict/stderr output, and errors unless accepted.
+    /// Runs [`Self::run_interact`], renders verdict/stderr output, and errors unless accepted.
     pub fn execute_interact(
         interact_config: InteractConfig,
         app_config: &Configuration,
@@ -203,7 +203,7 @@ impl Interactor {
             println!();
         }
 
-        let outcome = Self::run_interaction(interact_config, app_config)?;
+        let outcome = Self::run_interact(interact_config, app_config)?;
         let (code, desc) = Self::verdict_badge(outcome.verdict);
 
         println!();
@@ -213,16 +213,16 @@ impl Interactor {
             return Ok(());
         }
 
-        Self::print_stderr_block("solution stderr", &outcome.solution_stderr);
-        Self::print_stderr_block("judge stderr", &outcome.judge_stderr);
+        Self::print_stderr("solution stderr", &outcome.solution_stderr);
+        Self::print_stderr("judge stderr", &outcome.judge_stderr);
         anyhow::bail!("Interactive session failed ({desc})")
     }
 
     /// Configures the candidate solution `Command` with sandbox, limits, thread envs, and piped stdio.
-    fn build_solution_command(sol_bin: &Path, memory_limit_mb: Option<usize>) -> Command {
+    fn sol_cmd(sol_bin: &Path, mem_mb: Option<usize>) -> Command {
         let is_san = Runner::has_sanitizer(sol_bin);
         let flags = RunnerFlags {
-            memory_limit_mb,
+            memory_limit_mb: mem_mb,
             allow_threads: is_san,
             skip_rlimit_as: is_san,
             quiet_meta: true,
@@ -237,9 +237,9 @@ impl Interactor {
     }
 
     /// Configures the interactor `Command` with optional arguments and piped stdio.
-    fn build_interactor_command(judge_bin: &Path, interactor_args: &[String]) -> Command {
+    fn judge_cmd(judge_bin: &Path, args: &[String]) -> Command {
         let mut cmd = Command::new(judge_bin);
-        cmd.args(interactor_args)
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -247,7 +247,7 @@ impl Interactor {
     }
 
     /// Spawns a thread relaying lines from `reader` to `writer` while recording transcript lines.
-    fn spawn_relay_thread<R, W>(
+    fn spawn_relay<R, W>(
         reader: R,
         mut writer: W,
         side: TranscriptSide,
@@ -265,7 +265,7 @@ impl Interactor {
             loop {
                 line.clear();
                 let bytes = match buf_reader.read_line(&mut line) {
-                    Ok(n) => n,
+                    Ok(count) => count,
                     Err(_) => break,
                 };
                 if bytes == 0 {
@@ -297,7 +297,7 @@ impl Interactor {
     }
 
     /// Polls both child processes every 1 ms until both exit or `limit` elapses, killing on timeout.
-    fn wait_for_children(
+    fn wait_both(
         sol: &mut Child,
         judge: &mut Child,
         start: Instant,
@@ -319,14 +319,7 @@ impl Interactor {
             }
             if start.elapsed() > limit {
                 timed_out = true;
-                if sol_status.is_none() {
-                    let _ = sol.kill();
-                    sol_status = Some(sol.wait()?);
-                }
-                if judge_status.is_none() {
-                    let _ = judge.kill();
-                    judge_status = Some(judge.wait()?);
-                }
+                Self::kill_children(sol, judge, &mut sol_status, &mut judge_status)?;
                 break;
             }
             thread::sleep(Duration::from_millis(1));
@@ -335,6 +328,24 @@ impl Interactor {
         let final_sol = sol_status.context("Missing solution exit status")?;
         let final_judge = judge_status.context("Missing interactor exit status")?;
         Ok((final_sol, final_judge, timed_out))
+    }
+
+    /// Terminates any child process still running after a timeout and collects its exit status.
+    fn kill_children(
+        sol: &mut Child,
+        judge: &mut Child,
+        sol_status: &mut Option<ExitStatus>,
+        judge_status: &mut Option<ExitStatus>,
+    ) -> Result<()> {
+        if sol_status.is_none() {
+            let _ = sol.kill();
+            *sol_status = Some(sol.wait()?);
+        }
+        if judge_status.is_none() {
+            let _ = judge.kill();
+            *judge_status = Some(judge.wait()?);
+        }
+        Ok(())
     }
 
     /// Classifies the final [`InteractVerdict`] from timeout state and process exit statuses.
@@ -365,7 +376,7 @@ impl Interactor {
     }
 
     /// Prints a labeled stderr snippet when `stderr` contains non-whitespace output.
-    fn print_stderr_block(label: &str, stderr: &str) {
+    fn print_stderr(label: &str, stderr: &str) {
         let trimmed = stderr.trim();
         if trimmed.is_empty() {
             return;

@@ -1,17 +1,13 @@
 use crate::core::compiler::Compiler;
+use crate::utils::process::ProcessUtil;
 use crate::utils::ui::Ui;
 use anyhow::Result;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Maximum duration to wait for a `--version` or `-V` probe before terminating the child process.
-const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Interval between non-blocking child exit checks during a version probe.
-const VERSION_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Clipboard utility names probed during environment diagnostics.
 const CLIPBOARD_TOOLS: [&str; 4] = ["wl-copy", "xclip", "xsel", "pbcopy"];
@@ -54,7 +50,7 @@ impl Doctor {
             None => return ToolStatus::Missing,
         };
 
-        let path = match Self::resolve_executable(token) {
+        let path = match ProcessUtil::find_binary(token) {
             Some(path) => path,
             None => return ToolStatus::Missing,
         };
@@ -64,10 +60,10 @@ impl Doctor {
     }
 
     /// Reads `/proc/sys/kernel/perf_event_paranoid` on Linux and returns `(level, allowed)`.
-    pub fn perf_paranoid_status() -> Option<(i32, bool)> {
+    pub fn perf_status() -> Option<(i32, bool)> {
         #[cfg(target_os = "linux")]
         {
-            let raw = fs::read_to_string("/proc/sys/kernel/perf_event_paranoid").ok()?;
+            let raw = std::fs::read_to_string("/proc/sys/kernel/perf_event_paranoid").ok()?;
             let level = raw.trim().parse::<i32>().ok()?;
             Some((level, level <= 1))
         }
@@ -122,8 +118,8 @@ impl Doctor {
         }
 
         println!();
-        Self::render_perf_status();
-        Self::render_clipboard_summary(&report);
+        Self::render_perf();
+        Self::render_clip(&report);
 
         Ok(())
     }
@@ -150,8 +146,8 @@ impl Doctor {
     }
 
     /// Prints the Linux `perf_event_paranoid` status and remediation command when restricted.
-    fn render_perf_status() {
-        match Self::perf_paranoid_status() {
+    fn render_perf() {
+        match Self::perf_status() {
             Some((level, true)) => {
                 Ui::ok(format!(
                     "perf_event_paranoid = {} (hardware PMU profiling enabled)",
@@ -169,7 +165,7 @@ impl Doctor {
     }
 
     /// Prints a summary indicating whether any supported system clipboard utility is installed.
-    fn render_clipboard_summary(report: &[ToolCheck]) {
+    fn render_clip(report: &[ToolCheck]) {
         let available: Vec<&str> = report
             .iter()
             .filter(|check| CLIPBOARD_TOOLS.contains(&check.name.as_str()))
@@ -186,49 +182,9 @@ impl Doctor {
         }
     }
 
-    /// Resolves `token` directly if it contains a path separator, or searches `PATH`.
-    fn resolve_executable(token: &str) -> Option<PathBuf> {
-        let direct = Path::new(token);
-        if direct.components().count() > 1 {
-            if Self::is_executable_file(direct) {
-                return Some(direct.to_path_buf());
-            }
-            return None;
-        }
-
-        let path_env = std::env::var_os("PATH")?;
-        for dir in std::env::split_paths(&path_env) {
-            let candidate = dir.join(token);
-            if Self::is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-        None
-    }
-
-    /// Checks whether `path` refers to an existing regular file with executable permissions.
-    fn is_executable_file(path: &Path) -> bool {
-        let meta = match fs::metadata(path) {
-            Ok(meta) => meta,
-            Err(_) => return false,
-        };
-        if !meta.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode() & 0o111 != 0
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
-    }
-
     /// Queries `--version` for `path`, falling back to `-V` for `size`.
     fn probe_version(path: &Path, token: &str) -> Option<String> {
-        if let Some(version) = Self::run_version_probe(path, "--version") {
+        if let Some(version) = Self::run_probe(path, "--version") {
             return Some(version);
         }
 
@@ -237,58 +193,33 @@ impl Doctor {
             .and_then(|name| name.to_str())
             .unwrap_or(token);
         if basename == "size" {
-            return Self::run_version_probe(path, "-V");
+            return Self::run_probe(path, "-V");
         }
 
         None
     }
 
     /// Runs `path` with `flag` under a short timeout guard and extracts the first non-empty line.
-    fn run_version_probe(path: &Path, flag: &str) -> Option<String> {
-        let mut child = Command::new(path)
-            .arg(flag)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .ok()?;
+    fn run_probe(path: &Path, flag: &str) -> Option<String> {
+        let mut cmd = Command::new(path);
+        cmd.arg(flag).stdin(Stdio::null());
 
-        let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return None;
-                    }
-                    thread::sleep(VERSION_PROBE_POLL_INTERVAL);
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
-        }
-
-        let output = child.wait_with_output().ok()?;
+        let output = ProcessUtil::run_timeout(&mut cmd, PROBE_TIMEOUT).ok()?;
         if !output.status.success() {
             return None;
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        if let Some(line) = Self::first_non_empty_line(&stdout) {
+        if let Some(line) = Self::first_line(&stdout) {
             return Some(line);
         }
 
         let stderr = String::from_utf8_lossy(&output.stderr);
-        Self::first_non_empty_line(&stderr)
+        Self::first_line(&stderr)
     }
 
     /// Returns the first trimmed non-empty line from `text`.
-    fn first_non_empty_line(text: &str) -> Option<String> {
+    fn first_line(text: &str) -> Option<String> {
         text.lines()
             .map(str::trim)
             .find(|line| !line.is_empty())

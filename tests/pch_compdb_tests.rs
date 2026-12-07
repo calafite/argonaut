@@ -64,7 +64,7 @@ fn gcc_has_bits_stdc() -> bool {
     }
 }
 
-/// Verifies `PchManager::uses_bits_stdc` detects `<bits/stdc++.h>` directives with arbitrary whitespace
+/// Verifies `PchManager::uses_bits` detects `<bits/stdc++.h>` directives with arbitrary whitespace
 /// while rejecting comments, unrelated headers, and missing files.
 #[test]
 fn uses_bits_stdc_handles_true_false_and_whitespace() {
@@ -73,7 +73,7 @@ fn uses_bits_stdc_handles_true_false_and_whitespace() {
     let standard = workspace.path.join("standard.cpp");
     fs::write(&standard, "#include <bits/stdc++.h>\nint main() {}\n")
         .expect("failed to write standard.cpp");
-    assert!(PchManager::uses_bits_stdc(&standard));
+    assert!(PchManager::uses_bits(&standard));
 
     let spaced = workspace.path.join("spaced.cpp");
     fs::write(
@@ -81,12 +81,12 @@ fn uses_bits_stdc_handles_true_false_and_whitespace() {
         "   #   include   <bits/stdc++.h> // fast\nint main() {}\n",
     )
     .expect("failed to write spaced.cpp");
-    assert!(PchManager::uses_bits_stdc(&spaced));
+    assert!(PchManager::uses_bits(&spaced));
 
     let compact = workspace.path.join("compact.cpp");
     fs::write(&compact, "#include<bits/stdc++.h>\nint main() {}\n")
         .expect("failed to write compact.cpp");
-    assert!(PchManager::uses_bits_stdc(&compact));
+    assert!(PchManager::uses_bits(&compact));
 
     let commented = workspace.path.join("commented.cpp");
     fs::write(
@@ -94,14 +94,14 @@ fn uses_bits_stdc_handles_true_false_and_whitespace() {
         "// #include <bits/stdc++.h>\n#include <iostream>\nint main() {}\n",
     )
     .expect("failed to write commented.cpp");
-    assert!(!PchManager::uses_bits_stdc(&commented));
+    assert!(!PchManager::uses_bits(&commented));
 
     let plain = workspace.path.join("plain.cpp");
     fs::write(&plain, "#include <vector>\nint main() {}\n").expect("failed to write plain.cpp");
-    assert!(!PchManager::uses_bits_stdc(&plain));
+    assert!(!PchManager::uses_bits(&plain));
 
     let missing = workspace.path.join("does_not_exist.cpp");
-    assert!(!PchManager::uses_bits_stdc(&missing));
+    assert!(!PchManager::uses_bits(&missing));
 }
 
 /// Verifies `PchManager::cache_key` is deterministic and diverges when compiler, version, standard,
