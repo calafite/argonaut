@@ -92,7 +92,7 @@ fn compile_cpp_solution(dir: &Path, stem: &str, source: &str) -> (PathBuf, PathB
     (source_path, binary, tests_dir)
 }
 
-/// Verifies `Tester::validate_output_with_options` handles absolute/relative `--eps`, non-numeric
+/// Verifies `Tester::check_output` handles absolute/relative `--eps`, non-numeric
 /// mismatches, `NaN` failures, and `--ignore-case` comparisons.
 #[test]
 fn validate_output_handles_eps_and_ignore_case() {
@@ -101,62 +101,30 @@ fn validate_output_handles_eps_and_ignore_case() {
         ..TestOptions::default()
     };
 
-    assert!(Tester::validate_output_with_options(
-        "0.0000005",
-        "0.0",
-        &eps_opts
-    ));
-    assert!(!Tester::validate_output_with_options(
-        "0.00001", "0.0", &eps_opts
-    ));
+    assert!(Tester::check_output("0.0000005", "0.0", &eps_opts));
+    assert!(!Tester::check_output("0.00001", "0.0", &eps_opts));
 
-    assert!(Tester::validate_output_with_options(
-        "1000000.5",
-        "1000000.0",
-        &eps_opts
-    ));
-    assert!(!Tester::validate_output_with_options(
-        "1000002.0",
-        "1000000.0",
-        &eps_opts
-    ));
+    assert!(Tester::check_output("1000000.5", "1000000.0", &eps_opts));
+    assert!(!Tester::check_output("1000002.0", "1000000.0", &eps_opts));
 
-    assert!(!Tester::validate_output_with_options(
-        "abc", "1.0", &eps_opts
-    ));
-    assert!(!Tester::validate_output_with_options(
-        "NaN", "0.0", &eps_opts
-    ));
-    assert!(!Tester::validate_output_with_options(
-        "inf", "1e100", &eps_opts
-    ));
-    assert!(!Tester::validate_output_with_options(
-        "1.0 2.0", "1.0", &eps_opts
-    ));
+    assert!(!Tester::check_output("abc", "1.0", &eps_opts));
+    assert!(!Tester::check_output("NaN", "0.0", &eps_opts));
+    assert!(!Tester::check_output("inf", "1e100", &eps_opts));
+    assert!(!Tester::check_output("1.0 2.0", "1.0", &eps_opts));
 
     let case_opts = TestOptions {
         ignore_case: true,
         ..TestOptions::default()
     };
-    assert!(Tester::validate_output_with_options(
-        "yEs  nO", "YES no", &case_opts
-    ));
-    assert!(!Tester::validate_output_with_options(
-        "yEs",
-        "YES",
-        &TestOptions::default()
-    ));
+    assert!(Tester::check_output("yEs  nO", "YES no", &case_opts));
+    assert!(!Tester::check_output("yEs", "YES", &TestOptions::default()));
 
     let combined = TestOptions {
         eps: Some(1e-5),
         ignore_case: true,
         ..TestOptions::default()
     };
-    assert!(Tester::validate_output_with_options(
-        "OK 3.141592",
-        "ok 3.14159",
-        &combined
-    ));
+    assert!(Tester::check_output("OK 3.141592", "ok 3.14159", &combined));
 }
 
 /// Verifies custom `.cpp` checker compilation and execution accepts distinct valid permutations
@@ -216,7 +184,7 @@ fn custom_cpp_checker_accepts_valid_permutations_and_rejects_invalid_sum() {
         checker: Some(checker_path),
         ..TestOptions::default()
     };
-    let summary = Tester::run_suite_report(&binary, &options)
+    let summary = Tester::suite_report(&binary, &options)
         .expect("custom checker suite execution should succeed");
     assert_eq!(
         summary,
@@ -251,7 +219,7 @@ fn case_filter_runs_selected_case_and_errors_when_missing() {
         case_filter: Some("2".to_string()),
         ..TestOptions::default()
     };
-    let summary = Tester::run_suite_report(&binary, &only_two)
+    let summary = Tester::suite_report(&binary, &only_two)
         .expect("filtered suite for existing case 2 should succeed");
     assert_eq!(
         summary,
@@ -265,7 +233,7 @@ fn case_filter_runs_selected_case_and_errors_when_missing() {
         case_filter: Some("42".to_string()),
         ..TestOptions::default()
     };
-    let err = Tester::run_suite_report(&binary, &missing_case)
+    let err = Tester::suite_report(&binary, &missing_case)
         .expect_err("missing case filter must return an error");
     assert!(
         err.to_string().contains("42"),
@@ -273,7 +241,7 @@ fn case_filter_runs_selected_case_and_errors_when_missing() {
     );
 }
 
-/// Verifies `execute_test_with_options` with `rebuild: true` recompiles a stale binary so the
+/// Verifies `test_with` with `rebuild: true` recompiles a stale binary so the
 /// updated v2 output passes the suite.
 #[test]
 fn execute_test_with_rebuild_recompiles_stale_binary() {
@@ -292,7 +260,7 @@ fn execute_test_with_rebuild_recompiles_stale_binary() {
     fs::write(tests_dir.join("in_1.txt"), "").expect("write in_1");
     fs::write(tests_dir.join("out_1.txt"), "v2\n").expect("write out_1");
 
-    let before_summary = Tester::run_suite_report(&binary, &TestOptions::default())
+    let before_summary = Tester::suite_report(&binary, &TestOptions::default())
         .expect("initial v1 suite should run");
     assert_eq!(
         before_summary,
@@ -332,18 +300,18 @@ fn execute_test_with_rebuild_recompiles_stale_binary() {
         rebuild: true,
         ..TestOptions::default()
     };
-    Tester::execute_test_with_options(
+    Tester::test_with(
         Some(source_path.to_str().expect("utf-8 source path")),
         false,
         true,
         rebuild_options,
         &Configuration::default(),
     )
-    .expect("execute_test_with_options with rebuild should succeed");
+    .expect("test_with with rebuild should succeed");
 
     assert!(Compiler::stale_source(&binary).is_none());
 
-    let after_summary = Tester::run_suite_report(&binary, &TestOptions::default())
+    let after_summary = Tester::suite_report(&binary, &TestOptions::default())
         .expect("post-rebuild suite should succeed");
     assert_eq!(
         after_summary,
@@ -360,45 +328,45 @@ fn case_manager_add_list_numeric_sort_and_remove() {
     let workspace = TempWorkspace::new("argo_case_mgr");
     let tests_dir = workspace.path.join(".argo").join("tests").join("sol");
 
-    let id1 = CaseManager::add_case_in_dir(&tests_dir, "1 2\n", "3\n").expect("add case 1");
-    let id2 = CaseManager::add_case_in_dir(&tests_dir, "4 5\n", "9\n").expect("add case 2");
+    let id1 = CaseManager::add_case(&tests_dir, "1 2\n", "3\n").expect("add case 1");
+    let id2 = CaseManager::add_case(&tests_dir, "4 5\n", "9\n").expect("add case 2");
     assert_eq!(id1, 1);
     assert_eq!(id2, 2);
 
     fs::write(tests_dir.join("in_10.txt"), "10 20\n").expect("write in_10");
     fs::write(tests_dir.join("out_10.txt"), "30\n").expect("write out_10");
 
-    let id11 = CaseManager::add_case_in_dir(&tests_dir, "11\n", "11\n").expect("add case 11");
+    let id11 = CaseManager::add_case(&tests_dir, "11\n", "11\n").expect("add case 11");
     assert_eq!(id11, 11);
 
-    let listed = CaseManager::list_cases_in_dir(&tests_dir).expect("list cases");
+    let listed = CaseManager::list_cases(&tests_dir).expect("list cases");
     let ids: Vec<&str> = listed.iter().map(|entry| entry.id.as_str()).collect();
     assert_eq!(ids, vec!["1", "2", "10", "11"]);
     assert_eq!(listed[0].input_bytes, 4);
     assert_eq!(listed[0].output_bytes, Some(2));
     assert!(listed[0].output_path.is_some());
 
-    CaseManager::remove_case_in_dir(&tests_dir, "2").expect("remove case 2");
+    CaseManager::remove_case(&tests_dir, "2").expect("remove case 2");
     assert!(!tests_dir.join("in_2.txt").exists());
     assert!(!tests_dir.join("out_2.txt").exists());
 
-    let remaining: Vec<String> = CaseManager::list_cases_in_dir(&tests_dir)
+    let remaining: Vec<String> = CaseManager::list_cases(&tests_dir)
         .expect("list remaining")
         .into_iter()
         .map(|entry| entry.id)
         .collect();
     assert_eq!(remaining, vec!["1", "10", "11"]);
 
-    let missing_err = CaseManager::remove_case_in_dir(&tests_dir, "2")
-        .expect_err("removing missing case ID must error");
+    let missing_err =
+        CaseManager::remove_case(&tests_dir, "2").expect_err("removing missing case ID must error");
     assert!(missing_err.to_string().contains("2"));
 
-    let invalid_err = CaseManager::remove_case_in_dir(&tests_dir, "../1")
+    let invalid_err = CaseManager::remove_case(&tests_dir, "../1")
         .expect_err("removing path-traversal case ID must error");
     assert!(invalid_err.to_string().contains("Invalid"));
 }
 
-/// Verifies `Runner::execute_captured_with_args` forwards CLI arguments and CLI parsing accepts
+/// Verifies `Runner::run_args` forwards CLI arguments and CLI parsing accepts
 /// the new `test` flags and `case` subcommands.
 #[test]
 fn runner_with_args_and_cli_parsing_work() {
@@ -422,8 +390,8 @@ fn runner_with_args_and_cli_parsing_work() {
         quiet_meta: true,
         ..RunnerFlags::default()
     };
-    let result = Runner::execute_captured_with_args(&script, &args, &input_file, flags)
-        .expect("execute_captured_with_args should succeed");
+    let result =
+        Runner::run_args(&script, &args, &input_file, flags).expect("run_args should succeed");
     assert!(result.status.success());
     assert_eq!(result.stdout, "alpha|beta|gamma");
 

@@ -381,7 +381,7 @@ impl TestArgs {
             case_filter: self.case,
             rebuild: self.rebuild,
         };
-        Tester::execute_test_with_options(
+        Tester::test_with(
             self.target.as_deref(),
             self.input,
             self.no_input,

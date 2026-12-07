@@ -220,7 +220,7 @@ impl Interactor {
 
     /// Configures the candidate solution `Command` with sandbox, limits, thread envs, and piped stdio.
     fn build_solution_command(sol_bin: &Path, memory_limit_mb: Option<usize>) -> Command {
-        let is_san = Runner::is_sanitizer_binary(sol_bin);
+        let is_san = Runner::has_sanitizer(sol_bin);
         let flags = RunnerFlags {
             memory_limit_mb,
             allow_threads: is_san,
@@ -229,7 +229,7 @@ impl Interactor {
             ..RunnerFlags::default()
         };
         let mut cmd = Command::new(sol_bin);
-        Runner::apply_runtime_sandbox(&mut cmd, flags);
+        Runner::apply_sandbox(&mut cmd, flags);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

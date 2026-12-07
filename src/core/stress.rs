@@ -241,7 +241,7 @@ impl StressTester {
                 .unwrap_or_default()
                 .to_string_lossy();
             let tests_dir = ProjectLayout::from_binary(&executables.solution.path).tests_dir(&stem);
-            Some(CaseManager::add_case_in_dir(
+            Some(CaseManager::add_case(
                 &tests_dir,
                 &failure.input,
                 &failure.expected,
@@ -325,7 +325,7 @@ impl StressTester {
     /// Prepares a single source or binary path and inspects it for sanitizer instrumentation.
     fn prepare_binary(path: &Path, app_config: &Configuration) -> Result<PreparedBinary> {
         let bin_path = Compiler::prepare_exec(path, app_config)?;
-        let is_sanitizer = Runner::is_sanitizer_binary(&bin_path);
+        let is_sanitizer = Runner::has_sanitizer(&bin_path);
         Ok(PreparedBinary {
             path: bin_path,
             is_sanitizer,
@@ -383,7 +383,7 @@ impl StressTester {
     ) -> Result<Option<StressFailure>> {
         let gen_flags = Self::build_flags(&executables.generator, Some(AUXILIARY_TIMEOUT_MS), None);
         let gen_args = [seed.to_string()];
-        let gen_res = Runner::execute_captured_with_args(
+        let gen_res = Runner::run_args(
             &executables.generator.path,
             &gen_args,
             &scratch.empty_stdin,
@@ -412,7 +412,7 @@ impl StressTester {
             .unwrap_or(AUXILIARY_TIMEOUT_MS)
             .max(AUXILIARY_TIMEOUT_MS);
         let brute_flags = Self::build_flags(&executables.brute, Some(brute_timeout), None);
-        let brute_res = Runner::execute_captured(
+        let brute_res = Runner::run_captured(
             &executables.brute.path,
             &scratch.generated_input,
             brute_flags,
@@ -433,7 +433,7 @@ impl StressTester {
             stress_config.time_limit_ms,
             stress_config.memory_limit_mb,
         );
-        let sol_res = Runner::execute_captured(
+        let sol_res = Runner::run_captured(
             &executables.solution.path,
             &scratch.generated_input,
             sol_flags,
@@ -480,7 +480,7 @@ impl StressTester {
             });
         }
 
-        if Tester::is_memory_limit_exceeded(sol_res, memory_limit_mb) {
+        if Tester::is_mle(sol_res, memory_limit_mb) {
             return Some(StressFailure {
                 seed,
                 verdict: "MLE".to_string(),
@@ -529,7 +529,7 @@ impl StressTester {
                     ignore_case: stress_config.ignore_case,
                     ..TestOptions::default()
                 };
-                if Tester::validate_output_with_options(actual, expected, &options) {
+                if Tester::check_output(actual, expected, &options) {
                     return Ok(None);
                 }
                 return Ok(Some(StressFailure {
@@ -562,7 +562,7 @@ impl StressTester {
             scratch.checker_expected.to_string_lossy().into_owned(),
         ];
         let checker_flags = Self::build_flags(checker, Some(AUXILIARY_TIMEOUT_MS), None);
-        let checker_res = Runner::execute_captured_with_args(
+        let checker_res = Runner::run_args(
             &checker.path,
             &checker_args,
             &scratch.generated_input,
