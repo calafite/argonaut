@@ -92,6 +92,16 @@ impl ProjectLayout {
     pub fn profiler_script(&self) -> PathBuf {
         self.cache_dir().join("profiler.py")
     }
+
+    /// Returns the profile snapshot directory `.argo/profiles/<stem>`.
+    pub fn profiles_dir(&self, stem: &str) -> PathBuf {
+        self.cache_dir().join("profiles").join(stem)
+    }
+
+    /// Returns the profile snapshot file path `.argo/profiles/<stem>/<name>.json`.
+    pub fn profile_snapshot(&self, stem: &str, name: &str) -> PathBuf {
+        self.profiles_dir(stem).join(format!("{name}.json"))
+    }
 }
 
 /// Provides cross-platform path expansion, include directory discovery, and config directory helpers.

@@ -88,7 +88,7 @@ def parse_perf_stat_lines(lines):
 
 
 def run_perf(binary, input_files):
-    """Collect and emit cumulative hardware performance counter statistics via ``perf stat``."""
+    """Collect and emit cumulative hardware performance counters and structured metrics via ``perf stat``."""
     if not check_tool("perf"):
         print("@@ARGO_ERR@@'perf' is not installed or not in PATH.")
         return
@@ -140,15 +140,21 @@ def run_perf(binary, input_files):
     for event in events:
         if event in stats:
             print(f"@@ARGO_STAT@@{event} (cumulative)@@{stats[event]:,}")
+            if event == "cycles":
+                print(f"@@ARGO_METRIC@@cycles@@{stats['cycles']}")
+            elif event == "instructions":
+                print(f"@@ARGO_METRIC@@instructions@@{stats['instructions']}")
 
     if "cycles" in stats and "instructions" in stats and stats["cycles"] > 0:
         ipc = stats["instructions"] / stats["cycles"]
         print(f"@@ARGO_STAT@@Calculated IPC@@{ipc:.2f} (Target: >1.50)")
+        print(f"@@ARGO_METRIC@@ipc@@{ipc:.6f}")
     if "branches" in stats and "branch-misses" in stats and stats["branches"] > 0:
         branch_rate = (stats["branch-misses"] / stats["branches"]) * 100
         print(
             f"@@ARGO_STAT@@Branch Mispredict Rate@@{branch_rate:.2f}% (Target: <3.00%)"
         )
+        print(f"@@ARGO_METRIC@@branch_mispredict_pct@@{branch_rate:.6f}")
     if (
         "cache-references" in stats
         and "cache-misses" in stats
@@ -156,6 +162,7 @@ def run_perf(binary, input_files):
     ):
         cache_rate = (stats["cache-misses"] / stats["cache-references"]) * 100
         print(f"@@ARGO_STAT@@LLC Cache Miss Rate@@{cache_rate:.2f}% (Target: <5.00%)")
+        print(f"@@ARGO_METRIC@@llc_miss_pct@@{cache_rate:.6f}")
     if (
         "L1-dcache-loads" in stats
         and "L1-dcache-load-misses" in stats
@@ -163,6 +170,7 @@ def run_perf(binary, input_files):
     ):
         l1d_rate = (stats["L1-dcache-load-misses"] / stats["L1-dcache-loads"]) * 100
         print(f"@@ARGO_STAT@@L1D Cache Miss Rate@@{l1d_rate:.2f}% (Target: <5.00%)")
+        print(f"@@ARGO_METRIC@@l1d_miss_pct@@{l1d_rate:.6f}")
 
 
 def run_perf_sampling(binary, input_files):
@@ -407,16 +415,87 @@ def run_valgrind(binary, input_files):
     if i_refs > 0 and i1_misses > 0:
         rate = (i1_misses / i_refs) * 100
         print(f"@@ARGO_INFO@@I1 miss rate: {rate:.2f}%")
+        print(f"@@ARGO_METRIC@@i1_miss_pct@@{rate:.6f}")
     if d_refs > 0 and d1_misses > 0:
         rate = (d1_misses / d_refs) * 100
         print(f"@@ARGO_INFO@@D1 miss rate: {rate:.2f}%")
+        print(f"@@ARGO_METRIC@@d1_miss_pct@@{rate:.6f}")
     if ll_refs > 0 and ll_misses > 0:
         rate = (ll_misses / ll_refs) * 100
         print(f"@@ARGO_INFO@@Last-level miss rate: {rate:.2f}%")
+        print(f"@@ARGO_METRIC@@ll_miss_pct@@{rate:.6f}")
+
+
+def sanitize_metric_segment(name):
+    """Normalize a region label into a lowercase alphanumeric-and-underscore metric key segment."""
+    return re.sub(r"[^a-zA-Z0-9]+", "_", name).strip("_").lower()
+
+
+def parse_mca_output(stdout):
+    """Parse ``llvm-mca`` stdout into a list of ``(region_name, metrics_dict)`` tuples."""
+    region_header_re = re.compile(r"^\[\d+\]\s+Code Region(?:\s*-\s*(.+))?$")
+    metric_keys = ("Total Cycles", "Total uOps", "IPC", "Block RThroughput")
+
+    regions = []
+    current_name = None
+    current_metrics = None
+
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        header_match = region_header_re.match(stripped)
+        if header_match:
+            if current_metrics is not None:
+                regions.append((current_name, current_metrics))
+            raw_name = header_match.group(1)
+            cleaned_name = raw_name.strip() if raw_name else ""
+            current_name = cleaned_name if cleaned_name else None
+            current_metrics = {}
+            continue
+
+        for key in metric_keys:
+            prefix = f"{key}:"
+            if stripped.startswith(prefix):
+                raw_val = stripped.split(":", 1)[1].strip().replace(",", "")
+                try:
+                    numeric_val = float(raw_val)
+                except ValueError:
+                    break
+                if current_metrics is None:
+                    current_name = None
+                    current_metrics = {}
+                current_metrics[key] = numeric_val
+                break
+
+    if current_metrics is not None:
+        regions.append((current_name, current_metrics))
+
+    return regions
+
+
+def format_mca_stat_value(key, value):
+    """Format a parsed ``llvm-mca`` numeric metric for human-readable stat output."""
+    if key in ("Total Cycles", "Total uOps") and value.is_integer():
+        return str(int(value))
+    return f"{value}"
+
+
+def emit_mca_region_metrics(prefix, metrics):
+    """Emit structured ``@@ARGO_METRIC@@`` lines for a single ``llvm-mca`` region using ``prefix``."""
+    metric_map = (
+        ("Total Cycles", "cycles"),
+        ("IPC", "ipc"),
+        ("Block RThroughput", "rthroughput"),
+    )
+    for src_key, suffix in metric_map:
+        if src_key in metrics:
+            print(f"@@ARGO_METRIC@@{prefix}_{suffix}@@{metrics[src_key]}")
 
 
 def run_mca(asm_file):
-    """Run ``llvm-mca`` on ``asm_file`` and emit key microarchitectural throughput metrics."""
+    """Run ``llvm-mca`` on ``asm_file`` and emit per-region throughput stats and structured metrics."""
     if not check_tool("llvm-mca"):
         print("@@ARGO_ERR@@'llvm-mca' is not installed or not in PATH.")
         return
@@ -438,17 +517,21 @@ def run_mca(asm_file):
         )
         return
 
-    for line in res.stdout.splitlines():
-        stripped = line.strip()
-        if any(
-            stripped.startswith(prefix)
-            for prefix in ["Total Cycles:", "Total uOps:", "IPC:", "Block RThroughput:"]
-        ):
-            parts = stripped.split(":", 1)
-            if len(parts) == 2:
-                print(f"@@ARGO_STAT@@{parts[0].strip()}@@{parts[1].strip()}")
-            else:
-                print(f"@@ARGO_INFO@@{stripped}")
+    regions = parse_mca_output(res.stdout)
+    stat_keys = ("Total Cycles", "Total uOps", "IPC", "Block RThroughput")
+
+    for idx, (region_name, metrics) in enumerate(regions):
+        label_prefix = f"[{region_name}] " if region_name else ""
+        for key in stat_keys:
+            if key in metrics:
+                formatted = format_mca_stat_value(key, metrics[key])
+                print(f"@@ARGO_STAT@@{label_prefix}{key}@@{formatted}")
+
+        if idx == 0:
+            emit_mca_region_metrics("mca", metrics)
+        if region_name:
+            segment = sanitize_metric_segment(region_name) or f"region_{idx}"
+            emit_mca_region_metrics(f"mca_{segment}", metrics)
 
 
 def build_vectorization_command(
@@ -559,7 +642,7 @@ def run_vectorization_report(compiler, source_file):
 
 
 def run_size_analysis(binary):
-    """Inspect ELF section sizes via ``size`` and emit text, data, and bss footprints."""
+    """Inspect ELF section sizes via ``size`` and emit text, data, and bss footprints and metrics."""
     if not check_tool("size"):
         return
 
@@ -576,19 +659,24 @@ def run_size_analysis(binary):
         stats = dict(zip(headers, values))
 
         if "text" in stats:
+            text_bytes = int(stats["text"])
             print(
-                f"@@ARGO_STAT@@Code (.text) segment@@{int(stats['text']):,} bytes (Instructions)"
+                f"@@ARGO_STAT@@Code (.text) segment@@{text_bytes:,} bytes (Instructions)"
             )
+            print(f"@@ARGO_METRIC@@text_bytes@@{text_bytes}")
         if "data" in stats:
+            data_bytes = int(stats["data"])
             print(
-                f"@@ARGO_STAT@@Data (.data) segment@@{int(stats['data']):,} bytes (Initialized globals)"
+                f"@@ARGO_STAT@@Data (.data) segment@@{data_bytes:,} bytes (Initialized globals)"
             )
+            print(f"@@ARGO_METRIC@@data_bytes@@{data_bytes}")
         if "bss" in stats:
             bss_bytes = int(stats["bss"])
             bss_mb = bss_bytes / (1024 * 1024)
             print(
                 f"@@ARGO_STAT@@BSS (.bss) segment@@{bss_bytes:,} bytes ({bss_mb:.2f} MB globals)"
             )
+            print(f"@@ARGO_METRIC@@bss_bytes@@{bss_bytes}")
 
 
 def main():

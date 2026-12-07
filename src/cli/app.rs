@@ -12,7 +12,7 @@ use crate::core::compiler::{Compiler, PeekOptions};
 use crate::core::doctor::Doctor;
 use crate::core::formatter::Formatter;
 use crate::core::interact::{InteractConfig, Interactor};
-use crate::core::profiler::Profiler;
+use crate::core::profiler::{ProfileOptions, Profiler};
 use crate::core::scaffold::Scaffold;
 use crate::core::stress::{StressConfig, StressTester};
 use crate::core::tester::{TestOptions, Tester};
@@ -581,12 +581,26 @@ pub struct ProfileArgs {
     /// Path to an input file or directory of test cases to benchmark against
     #[arg(short, long)]
     pub input: Option<String>,
+
+    /// Save collected profile metrics as a named snapshot under `.argo/profiles/<target>/`
+    #[arg(long, value_name = "NAME")]
+    pub save: Option<String>,
+
+    /// Compare collected profile metrics against a previously saved snapshot
+    #[arg(long, value_name = "NAME")]
+    pub diff: Option<String>,
 }
 
 impl ProfileArgs {
     /// Executes the `profile` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
-        Profiler::execute_profile(self.target.as_deref(), self.input.as_deref(), config)
+        let options = ProfileOptions {
+            target: self.target.as_deref(),
+            input: self.input.as_deref(),
+            save: self.save.as_deref(),
+            diff: self.diff.as_deref(),
+        };
+        Profiler::execute_profile_with_options(options, config)
     }
 }
 
