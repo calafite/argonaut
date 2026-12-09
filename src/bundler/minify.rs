@@ -20,6 +20,17 @@ pub enum Token {
     Punct(String),
 }
 
+/// Preprocessor conditional nesting effect of a directive line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreprocCond {
+    /// Opens a conditional block (`#if`, `#ifdef`, `#ifndef`).
+    Open,
+    /// Closes a conditional block (`#endif`).
+    Close,
+    /// Preserves the current conditional nesting depth.
+    Other,
+}
+
 /// C++ keywords, primitive types, alternative operator tokens, `main`, `std`, and
 /// preprocessor directive names that must never be replaced by generated macros.
 const RESERVED_KEYWORDS: &[&str] = &[
@@ -226,8 +237,9 @@ impl Minifier {
         (dictionary, macro_defs)
     }
 
-    /// Reassembles minified tokens into C++ text, placing generated `#define` directives after
-    /// the last `#include` and inserting spaces where needed to prevent token pasting.
+    /// Reassembles minified tokens into C++ text, placing generated `#define` directives at the
+    /// last top-level (conditional depth 0) preprocessor boundary before the first non-preprocessor
+    /// token and inserting spaces where needed to prevent token pasting.
     fn assemble(
         tokens: Vec<Token>,
         dictionary: &HashMap<String, String>,
@@ -236,8 +248,8 @@ impl Minifier {
         let mut output = String::new();
         output.push_str("// COMPRESSED BY ARGONAUT\n");
 
-        let last_include = tokens.iter().rposition(Self::is_include);
-        if last_include.is_none() {
+        let insert_after = Self::define_pos(&tokens);
+        if insert_after.is_none() {
             Self::emit_defines(&mut output, macro_defs);
         }
 
@@ -291,7 +303,7 @@ impl Minifier {
                 }
             }
 
-            if last_include == Some(index) {
+            if insert_after == Some(index) {
                 Self::emit_defines(&mut output, macro_defs);
                 last_alnum = false;
                 last_punct = None;
@@ -308,25 +320,61 @@ impl Minifier {
         }
     }
 
-    /// Returns `true` when `token` is a `#include` preprocessor directive.
-    fn is_include(token: &Token) -> bool {
-        let line = match token {
-            Token::Preproc(line) => line,
-            _ => return false,
-        };
-        let trimmed = line.trim_start();
+    /// Returns the index of the last top-level preprocessor directive before the first
+    /// non-preprocessor token.
+    fn define_pos(tokens: &[Token]) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut insert_after = None;
+        for (index, token) in tokens.iter().enumerate() {
+            let line = match token {
+                Token::Preproc(line) => line,
+                Token::Word(_)
+                | Token::Punct(_)
+                | Token::StringLiteral(_)
+                | Token::CharLiteral(_) => break,
+            };
+            match Self::preproc_cond(line) {
+                PreprocCond::Open => depth += 1,
+                PreprocCond::Close => depth = depth.saturating_sub(1),
+                PreprocCond::Other => {}
+            }
+            if depth == 0 {
+                insert_after = Some(index);
+            }
+        }
+        insert_after
+    }
+
+    /// Classifies the preprocessor conditional nesting effect of `line`.
+    fn preproc_cond(line: &str) -> PreprocCond {
+        let trimmed = Self::skip_ws(line);
         let after_hash = match trimmed.strip_prefix(HASH) {
-            Some(rest) => rest.trim_start(),
-            None => return false,
+            Some(rest) => Self::skip_ws(rest),
+            None => return PreprocCond::Other,
         };
-        let after_kw = match after_hash.strip_prefix("include") {
-            Some(rest) => rest,
-            None => return false,
-        };
-        matches!(
-            after_kw.chars().next(),
-            Some(ch) if ch.is_whitespace() || ch == QUOTE || ch == '<'
-        )
+        let end = after_hash
+            .find(|ch: char| !LexUtil::is_ident(ch))
+            .unwrap_or(after_hash.len());
+        match &after_hash[..end] {
+            "if" | "ifdef" | "ifndef" => PreprocCond::Open,
+            "endif" => PreprocCond::Close,
+            _ => PreprocCond::Other,
+        }
+    }
+
+    /// Advances `slice` past leading horizontal whitespace and single-line `/* ... */` comments.
+    fn skip_ws(mut slice: &str) -> &str {
+        loop {
+            slice = slice.trim_start_matches([' ', '\t']);
+            let after_open = match slice.strip_prefix("/*") {
+                Some(rest) => rest,
+                None => return slice,
+            };
+            match after_open.find("*/") {
+                Some(end) => slice = &after_open[end + 2..],
+                None => return "",
+            }
+        }
     }
 
     /// Returns `true` if `ch` is an ASCII alphanumeric or underscore word character.
@@ -723,5 +771,70 @@ mod tests {
         assert!(Minifier::punct_space('>', '>'));
         assert!(Minifier::punct_space('.', '*'));
         assert!(!Minifier::punct_space(';', '}'));
+    }
+
+    /// Verifies generated `#define` macros appear after leading headers and before both the
+    /// first code token and any mid-file conditional `#include` blocks.
+    #[test]
+    fn minify_places_defines_before_code_and_outside_late_conditional_includes() {
+        let input = concat!(
+            "#include <vector>\n",
+            "#if defined(__GNUC__)\n",
+            "#define FAST_ATTR 1\n",
+            "#endif\n",
+            "namespace custom_ns {\n",
+            "int compute_weighted_total(int very_long_parameter_name) {\n",
+            "    return very_long_parameter_name + very_long_parameter_name + very_long_parameter_name;\n",
+            "}\n",
+            "}\n",
+            "#if defined(_WIN32)\n",
+            "#include <io.h>\n",
+            "#else\n",
+            "#include <unistd.h>\n",
+            "#endif\n",
+            "int main() {\n",
+            "    int very_long_parameter_name = 5;\n",
+            "    return custom_ns::compute_weighted_total(very_long_parameter_name);\n",
+            "}\n",
+        );
+        let minified = Minifier::minify(input);
+        let include_pos = minified.find("#include <vector>").unwrap();
+        let code_pos = minified.find("namespace").unwrap();
+        let branch_pos = minified.find("#if defined(_WIN32)").unwrap();
+
+        let define_matches: Vec<_> = minified.match_indices("#define Z").collect();
+        assert!(!define_matches.is_empty());
+        for (define_pos, _) in define_matches {
+            assert!(define_pos > include_pos);
+            assert!(define_pos < code_pos);
+            assert!(define_pos < branch_pos);
+        }
+    }
+
+    /// Verifies generated `#define` macros are emitted at depth 0 outside a leading `#ifdef`
+    /// block that contains `#include` directives and code.
+    #[test]
+    fn minify_places_defines_outside_leading_ifdef_containing_code() {
+        let input = concat!(
+            "#include <iostream>\n",
+            "#ifdef SOME_FLAG\n",
+            "#include <vector>\n",
+            "int helper_value(int very_long_identifier_name) {\n",
+            "    return very_long_identifier_name + very_long_identifier_name;\n",
+            "}\n",
+            "#endif\n",
+            "int main() {\n",
+            "    int very_long_identifier_name = 7;\n",
+            "    return very_long_identifier_name + very_long_identifier_name;\n",
+            "}\n",
+        );
+        let minified = Minifier::minify(input);
+        let include_pos = minified.find("#include <iostream>").unwrap();
+        let ifdef_pos = minified.find("#ifdef SOME_FLAG").unwrap();
+        let define_pos = minified
+            .find("#define Z0 very_long_identifier_name")
+            .unwrap();
+        assert!(define_pos > include_pos);
+        assert!(define_pos < ifdef_pos);
     }
 }
