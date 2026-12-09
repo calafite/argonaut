@@ -264,3 +264,56 @@ fn verify_bundle_accepts_valid_and_rejects_malformed_cpp() {
             .contains("Bundle syntax verification failed:")
     );
 }
+
+/// Verifies `Minifier::minify` places generated `#define` directives before code and outside
+/// mid-file conditional `#include` blocks so both branches compile and execute cleanly.
+#[test]
+fn minifier_handles_late_conditional_includes_for_both_branches() {
+    let workspace = TempWorkspace::new("argo_int_late_cond");
+    let source = concat!(
+        "#include <iostream>\n",
+        "#if defined(__GNUC__) || defined(__clang__)\n",
+        "#define CUSTOM_INLINE inline\n",
+        "#else\n",
+        "#define CUSTOM_INLINE\n",
+        "#endif\n",
+        "namespace custom_lib {\n",
+        "CUSTOM_INLINE int compute_scaled_result(int very_long_input_value) {\n",
+        "    int intermediate_accumulator = very_long_input_value * 2;\n",
+        "    return intermediate_accumulator + very_long_input_value;\n",
+        "}\n",
+        "}\n",
+        "#if defined(SIMULATE_WIN32)\n",
+        "#include <cstdint>\n",
+        "#define PLATFORM_TAG 101\n",
+        "#else\n",
+        "#include <unistd.h>\n",
+        "#define PLATFORM_TAG 202\n",
+        "#endif\n",
+        "int main() {\n",
+        "    int very_long_input_value = 7;\n",
+        "    int intermediate_accumulator = custom_lib::compute_scaled_result(very_long_input_value);\n",
+        "    int second_result = custom_lib::compute_scaled_result(intermediate_accumulator);\n",
+        "    std::cout << second_result << '|' << PLATFORM_TAG << '\\n';\n",
+        "    return 0;\n",
+        "}\n",
+    );
+
+    let minified = Minifier::minify(source);
+    let code_pos = minified.find("namespace").unwrap();
+    let cond_pos = minified.find("#if defined(SIMULATE_WIN32)").unwrap();
+
+    let define_matches: Vec<_> = minified.match_indices("#define Z").collect();
+    assert!(!define_matches.is_empty());
+    for (define_pos, _) in define_matches {
+        assert!(define_pos < code_pos);
+        assert!(define_pos < cond_pos);
+    }
+
+    let posix_out = compile_run(&workspace.path, "late_cond_posix", &minified);
+    assert_eq!(posix_out, "63|202\n");
+
+    let win_source = format!("#define SIMULATE_WIN32 1\n{minified}");
+    let win_out = compile_run(&workspace.path, "late_cond_win", &win_source);
+    assert_eq!(win_out, "63|101\n");
+}
