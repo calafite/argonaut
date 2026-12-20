@@ -1,3 +1,6 @@
+// author: Walter Linhares
+// created: 2026-06-05
+// modified: 2026-12-19
 use crate::utils::paths::PathUtilities;
 use crate::utils::ui::Ui;
 use anyhow::{Context, Result, bail};
@@ -6,66 +9,69 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Filename of the user configuration file inside the platform config directory.
+/// filename of the user configuration file inside the platform config directory.
 const CONFIG_FILE: &str = "Config.toml";
 
-/// Top-level Argonaut user configuration loaded from `Config.toml`.
+/// top-level Argonaut user configuration loaded from `Config.toml`.
 #[derive(Deserialize, Serialize, Default, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Configuration {
-    /// Settings governing problem scaffolding via `argo new` and `argo listen`.
+    /// settings governing problem scaffolding via `argo new` and `argo listen`.
     #[serde(default)]
     pub scaffold: ScaffoldConfig,
-    /// Settings governing C++ compilation, include paths, and logging.
+    /// settings governing C++ compilation, include paths, and logging.
     #[serde(default)]
     pub build: BuildConfig,
 }
 
-/// Configuration options for problem workspace scaffolding.
+/// configuration options for problem workspace scaffolding.
 #[derive(Deserialize, Serialize, Default, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ScaffoldConfig {
-    /// Optional filesystem path to a C++ template file copied into new solutions.
+    /// optional filesystem path to a C++ template file copied into new solutions.
     pub template_path: Option<String>,
-    /// Default to short problem codes rather than full problem titles when listening.
+    /// default to short problem codes rather than full problem titles when listening.
     pub short_name: bool,
 }
 
-/// Configuration options for C++ compilation and build diagnostics.
+/// configuration options for C++ compilation and build diagnostics.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct BuildConfig {
-    /// Extra include directories automatically passed to the compiler via `-I`.
+    /// extra include directories automatically passed to the compiler via `-i`.
     #[serde(default)]
     pub include_dirs: Vec<String>,
-    /// Default C++ compiler command (e.g. `g++` or `clang++`).
+    /// default C++ compiler command (e.g. `g++` or `clang++`).
     #[serde(default = "default_compiler")]
     pub compiler: String,
-    /// Default C++ language standard year (e.g. `17`, `20`, `23`).
+    /// default C++ language standard year (e.g. `17`, `20`, `23`).
     #[serde(default = "default_std")]
     pub std: u32,
-    /// Persist compiler warnings and errors to `.argo/<stem>.errors` when enabled.
+    /// persist compiler warnings and errors to `.argo/<stem>.errors` when enabled.
     #[serde(default)]
     pub log_file: bool,
-    /// Enable precompiled header (`<bits/stdc++.h>`) caching during builds.
+    /// enable precompiled header (`<bits/stdc++.h>`) caching during builds.
     #[serde(default)]
     pub pch: bool,
 }
 
-/// Returns the default C++ compiler command (`g++`).
+/// returns the default C++ compiler command (`g++`).
 fn default_compiler() -> String {
     String::from("g++")
 }
 
-/// Returns the default C++ language standard (`20`).
+/// returns the default C++ language standard (`20`).
 fn default_std() -> u32 {
     20u32
 }
 
-/// Resolves the `Config.toml` path inside `project_dirs`.
+/// resolves the `Config.toml` path inside `project_dirs`.
 fn default_path(project_dirs: ProjectDirs) -> PathBuf {
     project_dirs.config_dir().join(CONFIG_FILE)
 }
 
 impl Default for BuildConfig {
-    /// Constructs default build settings (`g++`, C++20, no extra include dirs, no log file, no PCH).
+    /// constructs default build settings (`g++`, C++20, no extra include dirs, no log file, no PCH).
     fn default() -> Self {
         Self {
             include_dirs: Vec::new(),
@@ -78,50 +84,35 @@ impl Default for BuildConfig {
 }
 
 impl Configuration {
-    /// Loads `Config.toml` from the platform config directory, returning defaults if absent.
+    /// loads `Config.toml` from the platform config directory, returning defaults if absent.
     pub fn load() -> Result<Self> {
         let config_file = ConfigManager::config_path()?;
-
-        if !config_file.exists() {
-            return Self::ok_default();
-        }
-
-        let contents = match fs::read_to_string(&config_file) {
-            Ok(contents) => contents,
-            Err(error) => {
-                let err_msg = format!(
-                    "Failed to read configuration file {}",
-                    config_file.display()
-                );
-                return Err(error).context(err_msg);
-            }
-        };
-
-        let configuration: Configuration = match toml::from_str(&contents) {
-            Ok(configuration) => configuration,
-            Err(error) => {
-                let err_msg = format!(
-                    "Failed to parse configuration file {}",
-                    config_file.display()
-                );
-                return Err(error).context(err_msg);
-            }
-        };
-
-        Ok(configuration)
+        Self::load_at(&config_file)
     }
 
-    /// Returns `Ok(Configuration::default())`.
-    fn ok_default() -> Result<Self> {
-        Ok(Self::default())
+    /// loads settings from `path`, returning defaults only when the file is absent.
+    fn load_at(path: &Path) -> Result<Self> {
+        let contents = match fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => {
+                let error_message = format!("Failed to read configuration file {}", path.display());
+                return Err(error).context(error_message);
+            }
+        };
+
+        let error_message = format!("Failed to parse configuration file {}", path.display());
+        toml::from_str(&contents).context(error_message)
     }
 }
 
-/// Service for locating, initializing, and inspecting `Config.toml`.
+/// service for locating, initializing, and inspecting `Config.toml`.
 pub struct ConfigManager;
 
 impl ConfigManager {
-    /// Resolves the full path to the active `Config.toml` file.
+    /// resolves the full path to the active `Config.toml` file.
     pub fn config_path() -> Result<PathBuf> {
         let project_dirs = match PathUtilities::project_dirs() {
             Some(directories) => directories,
@@ -131,7 +122,7 @@ impl ConfigManager {
         Ok(default_path(project_dirs))
     }
 
-    /// Writes a default pretty-printed `Config.toml` at `path`, guarding overwrites unless `force` is set.
+    /// writes a default pretty-printed `Config.toml` at `path`, guarding overwrites unless `force` is set.
     pub fn init_at(path: &Path, force: bool) -> Result<bool> {
         if path.exists() && !force {
             bail!(
@@ -141,24 +132,24 @@ impl ConfigManager {
         }
 
         if let Some(parent) = path.parent() {
-            let dir_err = || {
+            let directory_error = || {
                 format!(
                     "Failed to create configuration directory {}",
                     parent.display()
                 )
             };
-            fs::create_dir_all(parent).with_context(dir_err)?;
+            fs::create_dir_all(parent).with_context(directory_error)?;
         }
 
         let default_toml = toml::to_string_pretty(&Configuration::default())
             .context("Failed to serialize default configuration")?;
-        let write_err = || format!("Failed to write configuration file {}", path.display());
-        fs::write(path, default_toml).with_context(write_err)?;
+        let write_error = || format!("Failed to write configuration file {}", path.display());
+        fs::write(path, default_toml).with_context(write_error)?;
 
         Ok(true)
     }
 
-    /// Executes `argo config` subcommand actions (`--init`, `--path`, and `--show`).
+    /// executes `argo config` subcommand actions (`--init`, `--path`, and `--show`).
     pub fn execute_config(init: bool, path: bool, show: bool, force: bool) -> Result<()> {
         let config_file = Self::config_path()?;
 
@@ -190,5 +181,78 @@ impl ConfigManager {
         }
 
         Ok(())
+    }
+}
+
+/// tests configuration deserialization, defaults, and failure handling.
+#[cfg(test)]
+mod tests {
+    use super::{BuildConfig, Configuration};
+    use crate::utils::temp::TempDir;
+
+    /// unknown root configuration keys are rejected.
+    #[test]
+    fn root_unknown() {
+        let result = toml::from_str::<Configuration>("unexpected = true");
+        assert!(result.is_err());
+    }
+
+    /// unknown build configuration keys are rejected.
+    #[test]
+    fn build_unknown() {
+        let result = toml::from_str::<Configuration>("[build]\nunexpected = true");
+        assert!(result.is_err());
+    }
+
+    /// unknown scaffold configuration keys are rejected.
+    #[test]
+    fn scaffold_unknown() {
+        let result =
+            toml::from_str::<Configuration>("[scaffold]\nshort_name = false\nunexpected = true");
+        assert!(result.is_err());
+    }
+
+    /// known configuration keys retain their defaults and parsed values.
+    #[test]
+    fn known_config() {
+        let configuration = toml::from_str::<Configuration>(
+            r#"[scaffold]
+short_name = true
+
+[build]
+compiler = "clang++"
+std = 23"#,
+        )
+        .expect("known configuration keys should parse");
+
+        assert!(configuration.scaffold.short_name);
+        assert_eq!(configuration.build.compiler, "clang++");
+        assert_eq!(configuration.build.std, 23);
+        assert_eq!(BuildConfig::default().std, 20);
+    }
+
+    /// missing configuration files produce default settings.
+    #[test]
+    fn missing_config() {
+        let workspace =
+            TempDir::create("config_missing").expect("temporary directory should exist");
+        let config_path = workspace.path().join("Config.toml");
+
+        let configuration =
+            Configuration::load_at(&config_path).expect("missing configuration should default");
+
+        assert_eq!(configuration, Configuration::default());
+    }
+
+    /// reading a directory as a configuration file returns an error.
+    #[test]
+    fn directory_read() {
+        let workspace =
+            TempDir::create("config_directory").expect("temporary directory should exist");
+
+        let error = Configuration::load_at(workspace.path())
+            .expect_err("directory reads should not return default settings");
+
+        assert!(error.to_string().contains("configuration file"));
     }
 }
