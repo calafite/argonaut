@@ -1,4 +1,8 @@
-//! Automated GDB crash tracing with Python scripting and CLI fallback parsing.
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
+//! automated GDB crash tracing with Python scripting and CLI fallback parsing.
 
 use crate::utils::paths::ProjectLayout;
 use crate::utils::process::ProcessUtil;
@@ -11,48 +15,48 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Timeout applied to GDB subprocesses during automated crash tracing.
+/// timeout applied to GDB subprocesses during automated crash tracing.
 const GDB_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Single stack frame parsed from structured Python GDB tracer output.
+/// single stack frame parsed from structured Python GDB tracer output.
 struct PythonFrame {
-    /// Demangled or raw symbol name for the frame (`??` when missing).
+    /// demangled or raw symbol name for the frame (`??` when missing).
     func: String,
-    /// Source file path or filename reported by GDB (`??` when missing).
+    /// source file path or filename reported by GDB (`??` when missing).
     file: String,
-    /// Source line number as text (`"0"` when unavailable).
+    /// source line number as text (`"0"` when unavailable).
     line_num: String,
-    /// Trimmed source line snippet for the crashing frame, if readable.
+    /// trimmed source line snippet for the crashing frame, if readable.
     code: String,
 }
 
-/// Parsed crash report emitted by `tracer.py`.
+/// parsed crash report emitted by `tracer.py`.
 struct PythonTrace {
-    /// Crash description emitted by GDB (`@@ARGO_REASON@@`), if any.
+    /// crash description emitted by GDB (`@@ARGO_REASON@@`), if any.
     reason: Option<String>,
-    /// Collected stack frames up to `bt_limit`.
+    /// collected stack frames up to `bt_limit`.
     frames: Vec<PythonFrame>,
-    /// Whether any frame lacked function or file debug symbols.
+    /// whether any frame lacked function or file debug symbols.
     missing_symbols: bool,
 }
 
-/// Parsed crash report extracted from plain CLI GDB batch output.
+/// parsed crash report extracted from plain CLI GDB batch output.
 struct FallbackTrace {
-    /// Raw `#<index>` backtrace lines.
+    /// raw `#<index>` backtrace lines.
     frames: Vec<String>,
-    /// Signal or termination summary line from GDB.
+    /// signal or termination summary line from GDB.
     crash_reason: String,
-    /// Offending source line snippet printed before backtrace frames.
+    /// offending source line snippet printed before backtrace frames.
     offending_line: String,
-    /// Whether any frame contained `?? ()` indicating missing debug info.
+    /// whether any frame contained `?? ()` indicating missing debug info.
     missing_symbols: bool,
 }
 
-/// Collects and formats GDB crash backtraces when a child binary terminates abnormally.
+/// collects and formats GDB crash backtraces when a child binary terminates abnormally.
 pub(crate) struct CrashTracer;
 
 impl CrashTracer {
-    /// Collects and prints a GDB crash trace using either the default `in.txt` or `/dev/null`.
+    /// collects and prints a GDB crash trace using either the default `in.txt` or `/dev/null`.
     pub(crate) fn print_trace(binary: &Path, use_file: bool, bt_limit: usize) {
         if use_file {
             let input_path = ProjectLayout::from_binary(binary).default_input();
@@ -62,7 +66,7 @@ impl CrashTracer {
         }
     }
 
-    /// Collects and prints a GDB crash trace redirecting stdin from `input_path` or `/dev/null`.
+    /// collects and prints a GDB crash trace redirecting stdin from `input_path` or `/dev/null`.
     pub(crate) fn trace_input(binary: &Path, input_path: Option<&Path>, bt_limit: usize) {
         let input_redirect = match input_path {
             Some(path) => path.to_string_lossy().into_owned(),
@@ -118,7 +122,7 @@ impl CrashTracer {
         Self::render_python(trace);
     }
 
-    /// Writes the embedded `tracer.py` script into `.argo/` and returns its path.
+    /// writes the embedded `tracer.py` script into `.argo/` and returns its path.
     fn write_tracer(binary: &Path) -> Result<PathBuf> {
         let layout = ProjectLayout::from_binary(binary);
         let cache_dir = layout.cache_dir();
@@ -129,7 +133,7 @@ impl CrashTracer {
         Ok(tracer_path)
     }
 
-    /// Runs plain GDB CLI backtrace commands when Python GDB scripting is unavailable.
+    /// runs plain GDB CLI backtrace commands when Python GDB scripting is unavailable.
     fn trace_fallback(binary: &Path, input_redirect: &str, bt_limit: usize) {
         let quoted_input = ProcessUtil::shell_quote(input_redirect);
         let run_redirect = format!("run < {quoted_input} > /dev/null 2>&1");
@@ -168,15 +172,20 @@ impl CrashTracer {
         }
     }
 
-    /// Parses structured `@@ARGO_REASON@@` and `@@ARGO_FRAME@@` lines from Python GDB output.
+    /// parses structured error and frame records from Python GDB output.
     fn parse_python(output: &str) -> PythonTrace {
         let mut reason = None;
         let mut frames = Vec::new();
         let mut missing_symbols = false;
 
         for line in output.lines() {
-            if let Some(raw_reason) = line.strip_prefix("@@ARGO_REASON@@") {
-                reason = Some(raw_reason.trim().to_string());
+            if line.strip_prefix("@@ARGO_ERR@@").is_some() {
+                reason = Some("GDB Python tracer reported an error.".to_string());
+                continue;
+            }
+
+            if line.strip_prefix("@@ARGO_REASON@@").is_some() {
+                reason = Some("GDB reported a crash while collecting the trace.".to_string());
                 continue;
             }
 
@@ -209,7 +218,7 @@ impl CrashTracer {
         }
     }
 
-    /// Renders a formatted `PythonTrace` report to stdout.
+    /// renders a formatted `PythonTrace` report to stdout.
     fn render_python(trace: PythonTrace) {
         Ui::section("Automated Crash Trace");
 
@@ -254,7 +263,7 @@ impl CrashTracer {
         }
     }
 
-    /// Extracts crash reason, source line, and stack frames from plain GDB batch output.
+    /// extracts crash reason, source line, and stack frames from plain GDB batch output.
     fn parse_fallback(output: &str) -> FallbackTrace {
         let mut frames = Vec::new();
         let mut crash_reason = String::new();
@@ -271,7 +280,7 @@ impl CrashTracer {
                 && trimmed[1..]
                     .chars()
                     .next()
-                    .is_some_and(|ch| ch.is_ascii_digit());
+                    .is_some_and(|character| character.is_ascii_digit());
             if is_frame {
                 frames.push(trimmed.to_string());
                 continue;
@@ -288,9 +297,13 @@ impl CrashTracer {
                 continue;
             }
 
-            if let Some((line_number, _)) = trimmed.split_once(|ch: char| ch.is_whitespace()) {
-                let is_digits =
-                    !line_number.is_empty() && line_number.chars().all(|ch| ch.is_ascii_digit());
+            if let Some((line_number, _)) =
+                trimmed.split_once(|character: char| character.is_whitespace())
+            {
+                let is_digits = !line_number.is_empty()
+                    && line_number
+                        .chars()
+                        .all(|character| character.is_ascii_digit());
                 if is_digits {
                     offending_line = trimmed.to_string();
                 }
@@ -305,7 +318,7 @@ impl CrashTracer {
         }
     }
 
-    /// Renders a formatted `FallbackTrace` report to stdout.
+    /// renders a formatted `FallbackTrace` report to stdout.
     fn render_fallback(trace: FallbackTrace) {
         Ui::section("Instant GDB Stack Trace (Fallback Mode)");
 
@@ -325,5 +338,28 @@ impl CrashTracer {
                 "Trace missing symbols ('??'). Rebuild via `argo debug` for exact line numbers.",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CrashTracer;
+
+    /// verifies the error marker produces a safe diagnostic and leaves decoded frames intact.
+    #[test]
+    fn marker_frames() {
+        let trace = CrashTracer::parse_python(
+            "@@ARGO_ERR@@untrusted payload with a fake path\n@@ARGO_FRAME@@main@@main.cpp@@9@@return 1;",
+        );
+
+        assert!(include_str!("../tracer.py").contains("@@ARGO_ERR@@"));
+        assert_eq!(
+            trace.reason.as_deref(),
+            Some("GDB Python tracer reported an error.")
+        );
+        assert_eq!(trace.frames.len(), 1);
+        assert_eq!(trace.frames[0].func, "main");
+        assert_eq!(trace.frames[0].file, "main.cpp");
+        assert_eq!(trace.frames[0].line_num, "9");
     }
 }
