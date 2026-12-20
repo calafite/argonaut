@@ -1,45 +1,57 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
 use super::lexer::{LexUtil, LiteralState};
 use super::{BACKSLASH, HASH, LINE_BREAK, QUOTE, SINGLE_QUOTE, SLASH, STAR};
 
-/// Lexical state tracked across source lines so preprocessor-like text inside comments or raw
+/// lexical state tracked across source lines so preprocessor-like text inside comments or raw
 /// strings is never interpreted as conditional directives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LexState {
-    /// Normal C++ source text outside block comments, strings, and line comments.
+    /// normal C++ source text outside block comments, strings, and line comments.
     Normal,
-    /// Inside a `/* ... */` block comment spanning until the closing `*/`.
+
+    /// inside a multi-line block comment.
     BlockComment,
-    /// Inside a C++11 raw string literal storing its closing `)<delim>"` marker.
+
+    /// tracks a C++ raw string literal by its closing delimiter.
     RawString(String),
-    /// Inside a line-continued single- or double-quoted literal.
+
+    /// inside a line-continued single- or double-quoted literal.
     Quoted(char),
-    /// Inside a line-continued `//` single-line comment.
+
+    /// inside a line-continued single-line comment.
     LineComment,
 }
 
-/// Active conditional compilation frame tracked while stripping `LOCAL` guards.
+/// active conditional compilation frame tracked while stripping local guards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GuardFrame {
-    /// A `LOCAL`-specific guard whose directive lines are omitted from output.
+    /// a local-specific guard whose directive lines are omitted from output.
     Local {
-        /// Whether the enclosing scope was emitting when this guard opened.
+        /// whether the enclosing scope was emitting when this guard opened.
         parent_emitting: bool,
-        /// Whether the currently active branch emits lines when `parent_emitting` is `true`.
+
+        /// whether the active branch emits within an enabled enclosing scope.
         branch_emitting: bool,
-        /// Whether the guard opened as `#ifndef LOCAL` or `#if !defined(LOCAL)`.
+
+        /// whether the first branch represents a non-local build.
         initially_negated: bool,
-        /// Whether an `#else` branch has already been entered for this guard.
+
+        /// whether processing has switched to the alternate branch.
         in_else: bool,
     },
-    /// A non-`LOCAL` conditional block emitted verbatim when active.
+
+    /// a non-local conditional block emitted verbatim when active.
     Other {
-        /// Whether the enclosing scope was emitting when this block opened.
+        /// whether the enclosing scope was emitting when this block opened.
         parent_emitting: bool,
     },
 }
 
 impl GuardFrame {
-    /// Returns whether source lines directly inside this frame should be emitted.
+    /// returns whether source lines directly inside this frame should be emitted.
     fn is_emitting(self) -> bool {
         match self {
             Self::Local {
@@ -52,36 +64,42 @@ impl GuardFrame {
     }
 }
 
-/// Parsed preprocessor conditional directive recognized on a line in `LexState::Normal`.
+/// parsed conditional directive recognized outside comments and literals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Directive<'a> {
-    /// `#ifdef LOCAL`, `#if defined(LOCAL)`, or `#if defined LOCAL`.
+    /// a condition that selects the local-only branch.
     IfLocal,
-    /// `#ifndef LOCAL`, `#if !defined(LOCAL)`, or `#if !defined LOCAL`.
+
+    /// a condition that selects the non-local branch.
     IfNotLocal,
-    /// Any other `#if`, `#ifdef`, or `#ifndef` conditional directive.
+
+    /// another conditional directive whose contents remain unchanged.
     OtherIf,
-    /// `#elif` conditional branch with the condition tail after `elif`.
+
+    /// an alternate condition and its expression.
     Elif(&'a str),
-    /// `#else` branch directive.
+
+    /// a directive that selects the alternate branch.
     Else,
-    /// `#endif` directive closing the innermost conditional block.
+
+    /// a directive that closes the innermost conditional block.
     Endif,
 }
 
-/// Strips `LOCAL` conditional debug blocks (`#ifdef LOCAL`, `#ifndef LOCAL`, and `defined(LOCAL)`
-/// forms) from bundled C++ sources while preserving comments, raw strings, and nested guards.
+/// removes local-only debug sections while preserving other source text, comments, literals,
+/// and nested conditional structure.
 pub struct LocalStripper;
-
 impl LocalStripper {
-    /// Removes `LOCAL`-guarded debug blocks from `input` and returns the stripped C++ source.
+    /// removes local-guarded debug blocks from input and returns the stripped C++ source.
     pub fn strip_local(input: &str) -> String {
         let mut output = String::with_capacity(input.len());
-        let mut stack: Vec<GuardFrame> = Vec::new();
-        let mut lex_state = LexState::Normal;
 
+        let mut stack: Vec<GuardFrame> = Vec::new();
+
+        let mut lex_state = LexState::Normal;
         for raw_line in input.split_inclusive(LINE_BREAK) {
             let line_body = strip_ending(raw_line);
+
             let directive = if lex_state == LexState::Normal {
                 parse_dir(line_body)
             } else {
@@ -92,25 +110,22 @@ impl LocalStripper {
                 Some(dir) => apply_dir(dir, raw_line, &mut stack, &mut output),
                 None => stack_emitting(&stack),
             };
-
             if emit_line {
                 output.push_str(raw_line);
             }
-
             advance_lex(line_body, &mut lex_state);
         }
-
         output
     }
 }
 
-/// Returns `true` when the active conditional stack allows emitting lines.
+/// returns true when the active conditional stack allows emitting lines.
 fn stack_emitting(stack: &[GuardFrame]) -> bool {
     stack.last().is_none_or(|frame| frame.is_emitting())
 }
 
-/// Updates `stack` for `directive`, writing synthetic `#if` lines when needed and returning
-/// whether `raw_line` itself should be emitted verbatim.
+/// updates conditional state, writing a synthetic opening directive when required and returning
+/// whether the input line should be emitted verbatim.
 fn apply_dir<'a>(
     directive: Directive<'a>,
     raw_line: &str,
@@ -161,6 +176,7 @@ fn apply_dir<'a>(
                 } else {
                     if parent_emit {
                         let indent = leading_ws(raw_line);
+
                         let ending = line_ending(raw_line);
                         output.push_str(indent);
                         output.push_str("#if");
@@ -200,13 +216,13 @@ fn apply_dir<'a>(
     }
 }
 
-/// Strips a trailing `\r\n` or `\n` from `raw_line`.
+/// removes a trailing line ending from a source line.
 fn strip_ending(raw_line: &str) -> &str {
     let without_lf = raw_line.strip_suffix(LINE_BREAK).unwrap_or(raw_line);
     without_lf.strip_suffix('\r').unwrap_or(without_lf)
 }
 
-/// Returns the trailing `\r\n`, `\n`, or empty slice at the end of `raw_line`.
+/// returns a source line without its ending and the ending separately.
 fn line_ending(raw_line: &str) -> &str {
     if raw_line.ends_with("\r\n") {
         "\r\n"
@@ -217,15 +233,15 @@ fn line_ending(raw_line: &str) -> &str {
     }
 }
 
-/// Returns the leading horizontal whitespace prefix of `line`.
+/// returns the leading horizontal whitespace prefix of line.
 fn leading_ws(line: &str) -> &str {
     let end = line
-        .find(|ch: char| !matches!(ch, ' ' | '\t'))
+        .find(|character: char| !matches!(character, ' ' | '\t'))
         .unwrap_or(line.len());
     &line[..end]
 }
 
-/// Skips leading horizontal whitespace and single-line `/* ... */` comments on a slice.
+/// skips leading horizontal whitespace and single-line block comments.
 fn strip_ws(mut slice: &str) -> &str {
     loop {
         slice = slice.trim_start_matches([' ', '\t']);
@@ -238,26 +254,29 @@ fn strip_ws(mut slice: &str) -> &str {
                 None => return "",
             }
         }
+
         return slice;
     }
 }
 
-/// Parses a single preprocessor directive from `line_body`, if present.
+/// parses a conditional directive from one source line when present.
 fn parse_dir(line_body: &str) -> Option<Directive<'_>> {
     let after_ws = strip_ws(line_body);
+
     let after_hash = after_ws.strip_prefix(HASH)?;
+
     let hash_rest = strip_ws(after_hash);
 
     let word_len = hash_rest
-        .find(|ch: char| !LexUtil::is_ident(ch))
+        .find(|character: char| !LexUtil::is_ident(character))
         .unwrap_or(hash_rest.len());
     if word_len == 0 {
         return None;
     }
 
     let keyword = &hash_rest[..word_len];
-    let rest = &hash_rest[word_len..];
 
+    let rest = &hash_rest[word_len..];
     match keyword {
         "ifdef" => {
             let tokens = tokenize_cond(rest);
@@ -292,25 +311,27 @@ fn parse_dir(line_body: &str) -> Option<Directive<'_>> {
     }
 }
 
-/// Tokenizes a single-line `#if`, `#ifdef`, or `#ifndef` expression while ignoring comments.
+/// scans one conditional expression while ignoring comment text.
 fn tokenize_cond(expr: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
-    let mut pos = 0usize;
 
+    let mut pos = 0usize;
     while pos < expr.len() {
         let rest = &expr[pos..];
-        let ch = match rest.chars().next() {
-            Some(ch) => ch,
+
+        let character = match rest.chars().next() {
+            Some(character) => character,
             None => break,
         };
-
-        if ch.is_ascii_whitespace() {
-            pos += ch.len_utf8();
+        if character.is_ascii_whitespace() {
+            pos += character.len_utf8();
             continue;
         }
+
         if rest.starts_with("//") {
             break;
         }
+
         if let Some(comment_body) = rest.strip_prefix("/*") {
             match comment_body.find("*/") {
                 Some(end_idx) => {
@@ -320,13 +341,15 @@ fn tokenize_cond(expr: &str) -> Vec<&str> {
                 None => break,
             }
         }
-        if matches!(ch, '(' | ')' | '!') {
-            let end = pos + ch.len_utf8();
+
+        if matches!(character, '(' | ')' | '!') {
+            let end = pos + character.len_utf8();
             tokens.push(&expr[pos..end]);
             pos = end;
             continue;
         }
-        if LexUtil::is_ident(ch) {
+
+        if LexUtil::is_ident(character) {
             let len = rest
                 .find(|next: char| !LexUtil::is_ident(next))
                 .unwrap_or(rest.len());
@@ -334,15 +357,13 @@ fn tokenize_cond(expr: &str) -> Vec<&str> {
             pos += len;
             continue;
         }
-
         tokens.push("?");
-        pos += ch.len_utf8();
+        pos += character.len_utf8();
     }
-
     tokens
 }
 
-/// Advances `state` across every character of `line_body` (without line ending).
+/// advances lexical state across a line body without its line ending.
 fn advance_lex(line_body: &str, state: &mut LexState) {
     if *state == LexState::LineComment {
         if !line_body.ends_with(BACKSLASH) {
@@ -352,20 +373,21 @@ fn advance_lex(line_body: &str, state: &mut LexState) {
     }
 
     let mut pos = 0usize;
-    let mut raw_start = 0usize;
-    let mut literal = LiteralState::default();
 
+    let mut raw_start = 0usize;
+
+    let mut literal = LiteralState::default();
     while pos < line_body.len() {
-        let ch = match line_body[pos..].chars().next() {
-            Some(ch) => ch,
+        let character = match line_body[pos..].chars().next() {
+            Some(character) => character,
             None => break,
         };
-        let next_pos = pos + ch.len_utf8();
 
+        let next_pos = pos + character.len_utf8();
         match state {
             LexState::LineComment => return,
             LexState::BlockComment => {
-                if ch == STAR && line_body[next_pos..].starts_with(SLASH) {
+                if character == STAR && line_body[next_pos..].starts_with(SLASH) {
                     pos = next_pos + 1;
                     *state = LexState::Normal;
                     literal.reset();
@@ -383,12 +405,12 @@ fn advance_lex(line_body: &str, state: &mut LexState) {
                 }
             }
             LexState::Quoted(quote) => {
-                if ch == BACKSLASH {
+                if character == BACKSLASH {
                     match line_body[next_pos..].chars().next() {
                         Some(escaped) => pos = next_pos + escaped.len_utf8(),
                         None => return,
                     }
-                } else if ch == *quote {
+                } else if character == *quote {
                     pos = next_pos;
                     *state = LexState::Normal;
                     literal.reset();
@@ -397,7 +419,7 @@ fn advance_lex(line_body: &str, state: &mut LexState) {
                 }
             }
             LexState::Normal => {
-                let raw_open = if ch == 'R' && LexUtil::raw_prefix(&line_body[..pos]) {
+                let raw_open = if character == 'R' && LexUtil::raw_prefix(&line_body[..pos]) {
                     LexUtil::parse_delim(&line_body[next_pos..])
                 } else {
                     None
@@ -410,11 +432,11 @@ fn advance_lex(line_body: &str, state: &mut LexState) {
                     continue;
                 }
 
-                if ch == QUOTE {
+                if character == QUOTE {
                     pos = next_pos;
                     *state = LexState::Quoted(QUOTE);
                     literal.reset();
-                } else if ch == SINGLE_QUOTE {
+                } else if character == SINGLE_QUOTE {
                     pos = next_pos;
                     if literal.in_number() {
                         literal.advance(SINGLE_QUOTE);
@@ -422,20 +444,20 @@ fn advance_lex(line_body: &str, state: &mut LexState) {
                         *state = LexState::Quoted(SINGLE_QUOTE);
                         literal.reset();
                     }
-                } else if ch == SLASH && line_body[next_pos..].starts_with(SLASH) {
+                } else if character == SLASH && line_body[next_pos..].starts_with(SLASH) {
                     *state = if line_body.ends_with(BACKSLASH) {
                         LexState::LineComment
                     } else {
                         LexState::Normal
                     };
                     return;
-                } else if ch == SLASH && line_body[next_pos..].starts_with(STAR) {
+                } else if character == SLASH && line_body[next_pos..].starts_with(STAR) {
                     pos = next_pos + 1;
                     *state = LexState::BlockComment;
                     literal.reset();
                 } else {
                     pos = next_pos;
-                    literal.advance(ch);
+                    literal.advance(character);
                 }
             }
         }

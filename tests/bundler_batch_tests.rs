@@ -1,3 +1,7 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
 mod common;
 
 use argonaut::bundler::{BundleOptions, BundleStrategyKind, Bundler, local_strip::LocalStripper};
@@ -10,8 +14,8 @@ use std::net::{TcpListener, TcpStream};
 use std::thread;
 use std::time::Duration;
 
-/// Allocates an available ephemeral TCP port on `127.0.0.1`.
-fn reserve_loopback_port() -> u16 {
+/// asks the operating system to reserve an available local port.
+fn reserve_port() -> u16 {
     let listener =
         TcpListener::bind("127.0.0.1:0").expect("failed to bind ephemeral loopback port");
     listener
@@ -20,8 +24,8 @@ fn reserve_loopback_port() -> u16 {
         .port()
 }
 
-/// Connects to `127.0.0.1:<port>`, retrying briefly while the background listener starts up.
-fn connect_with_retry(port: u16) -> TcpStream {
+/// retries loopback connections until the listener is ready, with a bounded wait.
+fn connect_retry(port: u16) -> TcpStream {
     let addr = format!("127.0.0.1:{port}");
     for _ in 0..100 {
         match TcpStream::connect(&addr) {
@@ -34,15 +38,17 @@ fn connect_with_retry(port: u16) -> TcpStream {
                     .expect("failed to set write timeout");
                 return stream;
             }
+
             Err(_) => thread::sleep(Duration::from_millis(20)),
         }
     }
     panic!("timed out waiting for ProblemListener on {addr}");
 }
 
-/// Sends a JSON `POST` payload to `127.0.0.1:<port>` and returns `(status_code, response_body)`.
+/// sends a JSON request over loopback and returns the response status and body.
 fn post_json(port: u16, json_body: &str) -> (u16, String) {
-    let mut stream = connect_with_retry(port);
+    let mut stream = connect_retry(port);
+
     let request = format!(
         "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         json_body.len(),
@@ -51,12 +57,12 @@ fn post_json(port: u16, json_body: &str) -> (u16, String) {
     stream
         .write_all(request.as_bytes())
         .expect("failed to write HTTP request");
-
     let mut response = String::new();
     stream
         .read_to_string(&mut response)
         .expect("failed to read HTTP response");
     let status_line = response.lines().next().unwrap_or_default();
+
     let code = status_line
         .split_whitespace()
         .nth(1)
@@ -65,10 +71,9 @@ fn post_json(port: u16, json_body: &str) -> (u16, String) {
     (code, response)
 }
 
-/// Verifies `LocalStripper::strip_local` drops `#ifdef LOCAL`, `#if defined(LOCAL)`, and
-/// `#if defined LOCAL` blocks while preserving `#else` bodies and stripping directive lines.
+/// verifies local-only branches are removed while alternate production branches remain.
 #[test]
-fn strip_local_handles_ifdef_defined_and_else_branches() {
+fn local_else() {
     let source = concat!(
         "#include <iostream>\n",
         "#ifdef LOCAL\n",
@@ -100,10 +105,9 @@ fn strip_local_handles_ifdef_defined_and_else_branches() {
     assert!(!stripped.contains("#endif"));
 }
 
-/// Verifies `LocalStripper::strip_local` handles `#ifndef LOCAL`, `#if !defined(LOCAL)`, and
-/// `#if !defined LOCAL` by emitting the `then` branch and dropping any `#else` branch.
+/// verifies non-local branches are kept while alternate debug branches are removed.
 #[test]
-fn strip_local_handles_ifndef_and_negated_defined_forms() {
+fn local_negated() {
     let source = concat!(
         "#ifndef LOCAL\n",
         "const bool fast_io = true;\n",
@@ -132,10 +136,10 @@ fn strip_local_handles_ifndef_and_negated_defined_forms() {
     assert!(!stripped.contains("#endif"));
 }
 
-/// Verifies nested `#if`/`#ifdef` blocks inside a dropped `LOCAL` region do not prematurely close
-/// the outer guard, while nested blocks inside kept regions are preserved verbatim.
+/// verifies nested conditionals do not close an outer removed region and kept regions retain
+/// their original structure.
 #[test]
-fn strip_local_tracks_nested_conditionals_cleanly() {
+fn local_nested() {
     let source = concat!(
         "#ifdef LOCAL\n",
         "#ifdef VERBOSE\n",
@@ -161,10 +165,9 @@ fn strip_local_tracks_nested_conditionals_cleanly() {
     assert!(stripped.contains("int always_kept = 5;"));
 }
 
-/// Verifies `LocalStripper::strip_local` ignores `#ifdef LOCAL` and `#endif` tokens inside
-/// multi-line block comments and C++11 raw string literals.
+/// verifies directives inside comments and raw strings are treated as source text.
 #[test]
-fn strip_local_ignores_directives_in_block_comments_and_raw_strings() {
+fn local_lexical() {
     let source = concat!(
         "/*\n",
         "#ifdef LOCAL\n",
@@ -193,11 +196,11 @@ fn strip_local_ignores_directives_in_block_comments_and_raw_strings() {
     assert!(stripped.contains("int survived = 42;"));
 }
 
-/// Verifies `LocalStripper::strip_local` output compiles cleanly with `g++ -std=c++20` without
-/// `-DLOCAL` and executes the non-local branch at runtime.
+/// verifies stripped output compiles and runs using the production conditional branch.
 #[test]
-fn strip_local_output_compiles_with_gpp_without_local_define() {
+fn local_compiles() {
     let workspace = TempWorkspace::new("argo_strip_local_cpp");
+
     let source = concat!(
         "#include <iostream>\n",
         "#include <string>\n",
@@ -222,18 +225,21 @@ fn strip_local_output_compiles_with_gpp_without_local_define() {
     );
 
     let stripped = LocalStripper::strip_local(source);
+
     let stdout = compile_run(&workspace.path, "stripped", &stripped);
     assert_eq!(stdout.trim(), "42:1");
 }
 
-/// Verifies `Bundler::execute_bundle` applies `--strip-local` before writing the bundled file.
+/// verifies bundle execution strips local-only code before writing output.
 #[test]
-fn bundler_execute_bundle_strips_local_when_enabled() {
+fn strip_bundle() {
     let workspace = TempWorkspace::new("argo_bundle_strip_exec");
-    let helper_hpp = workspace.path.join("dbg.hpp");
-    let main_cpp = workspace.path.join("main.cpp");
-    let out_cpp = workspace.path.join("submit.cpp");
 
+    let helper_hpp = workspace.path.join("dbg.hpp");
+
+    let main_cpp = workspace.path.join("main.cpp");
+
+    let out_cpp = workspace.path.join("submit.cpp");
     fs::write(&helper_hpp, "int helper_fn() { return 5; }\n").unwrap();
     fs::write(
         &main_cpp,
@@ -256,19 +262,19 @@ fn bundler_execute_bundle_strips_local_when_enabled() {
         strip_local: true,
         copy: false,
     };
+
     let config = Configuration::default();
     Bundler::execute_bundle(&main_cpp, options, &config)
         .expect("Bundler::execute_bundle should succeed");
-
     let bundled = fs::read_to_string(&out_cpp).unwrap();
     assert!(bundled.contains("helper_fn"));
     assert!(!bundled.contains("local_var"));
     assert!(!bundled.contains("#ifdef LOCAL"));
 }
 
-/// Verifies `ProblemListener::short_name` for CodeChef, SPOJ, Luogu, QOJ, and DMOJ URLs.
+/// verifies problem names are extracted from supported judge URL formats.
 #[test]
-fn generate_short_name_supports_expanded_judges() {
+fn judge_names() {
     assert_eq!(
         ProblemListener::short_name("https://www.codechef.com/problems/flow001"),
         Some("FLOW001".to_string())
@@ -291,15 +297,18 @@ fn generate_short_name_supports_expanded_judges() {
     );
 }
 
-/// Verifies `ProblemListener::start_with` groups a 2-problem batch inside `<group>/<name>/`,
-/// writes `.argo/tests/<name>/` fixtures, and exits cleanly after problem 2 when
-/// `exit_after_batch` is enabled.
+/// verifies that the listener stores problems under their shared group and individual names,
+/// writes each problem’s test fixtures and exits after the configured batch completes.
 #[test]
-fn problem_listener_groups_batch_and_exits_after_completion() {
+fn listener_batch() {
     let workspace = TempWorkspace::new("argo_batch_server");
+
     let _cwd_guard = CwdGuard::enter(&workspace.path);
-    let port = reserve_loopback_port();
+
+    let port = reserve_port();
+
     let config = Configuration::default();
+
     let options = ListenOptions {
         port,
         short_override: true,
@@ -309,7 +318,7 @@ fn problem_listener_groups_batch_and_exits_after_completion() {
 
     let server_handle = thread::spawn(move || ProblemListener::start_with(options, &config));
 
-    let payload_a = r#"{
+    let first_payload = r#"{
         "name": "A. First Task",
         "group": "Codeforces - Round 950",
         "url": "https://codeforces.com/contest/1980/problem/A",
@@ -318,7 +327,8 @@ fn problem_listener_groups_batch_and_exits_after_completion() {
         "tests": [{"input": "1\n", "output": "YES\n"}],
         "batch": {"id": "batch-950", "size": 2}
     }"#;
-    let payload_b = r#"{
+
+    let second_payload = r#"{
         "name": "B. Second Task",
         "group": "Codeforces - Round 950",
         "url": "https://codeforces.com/contest/1980/problem/B",
@@ -328,11 +338,11 @@ fn problem_listener_groups_batch_and_exits_after_completion() {
         "batch": {"id": "batch-950", "size": 2}
     }"#;
 
-    let (status_a, _) = post_json(port, payload_a);
-    assert_eq!(status_a, 200);
+    let (first_status, _) = post_json(port, first_payload);
+    assert_eq!(first_status, 200);
 
-    let (status_b, _) = post_json(port, payload_b);
-    assert_eq!(status_b, 200);
+    let (second_status, _) = post_json(port, second_payload);
+    assert_eq!(second_status, 200);
 
     let server_result = server_handle
         .join()
@@ -343,18 +353,22 @@ fn problem_listener_groups_batch_and_exits_after_completion() {
     );
 
     let group_dir = workspace.path.join("codeforces_round_950");
-    let prob_a_cpp = group_dir.join("1980A/1980A.cpp");
-    let prob_a_in = group_dir.join("1980A/.argo/tests/1980A/in_1.txt");
-    let prob_a_out = group_dir.join("1980A/.argo/tests/1980A/out_1.txt");
 
-    let prob_b_cpp = group_dir.join("1980B/1980B.cpp");
-    let prob_b_in = group_dir.join("1980B/.argo/tests/1980B/in_1.txt");
-    let prob_b_out = group_dir.join("1980B/.argo/tests/1980B/out_1.txt");
+    let first_source = group_dir.join("1980A/1980A.cpp");
 
-    assert!(prob_a_cpp.is_file());
-    assert!(prob_b_cpp.is_file());
-    assert_eq!(fs::read_to_string(&prob_a_in).unwrap(), "1\n");
-    assert_eq!(fs::read_to_string(&prob_a_out).unwrap(), "YES\n");
-    assert_eq!(fs::read_to_string(&prob_b_in).unwrap(), "2\n");
-    assert_eq!(fs::read_to_string(&prob_b_out).unwrap(), "NO\n");
+    let first_input = group_dir.join("1980A/.argo/tests/1980A/in_1.txt");
+
+    let first_output = group_dir.join("1980A/.argo/tests/1980A/out_1.txt");
+
+    let second_source = group_dir.join("1980B/1980B.cpp");
+
+    let second_input = group_dir.join("1980B/.argo/tests/1980B/in_1.txt");
+
+    let second_output = group_dir.join("1980B/.argo/tests/1980B/out_1.txt");
+    assert!(first_source.is_file());
+    assert!(second_source.is_file());
+    assert_eq!(fs::read_to_string(&first_input).unwrap(), "1\n");
+    assert_eq!(fs::read_to_string(&first_output).unwrap(), "YES\n");
+    assert_eq!(fs::read_to_string(&second_input).unwrap(), "2\n");
+    assert_eq!(fs::read_to_string(&second_output).unwrap(), "NO\n");
 }

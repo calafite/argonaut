@@ -1,3 +1,7 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
 mod common;
 
 use argonaut::bundler::comment::strip_comments;
@@ -7,10 +11,10 @@ use argonaut::config::settings::Configuration;
 use common::{TempWorkspace, compile_run};
 use std::fs;
 
-/// Verifies `strip_comments` removes line and block comments while preserving escaped quotes,
+/// verifies comment removal preserves escaped quotes and literal contents while deleting comments,
 /// C++14 digit separators, prefixed character literals, and C++11 raw strings.
 #[test]
-fn strip_comments_handles_literals_separators_and_raw_strings() {
+fn comment_literals() {
     let input = concat!(
         "int a = 1; // line comment\n",
         "const char* q = \"escaped \\\" // not comment /* still string */ \\\"\"; /* block\n",
@@ -27,7 +31,6 @@ fn strip_comments_handles_literals_separators_and_raw_strings() {
     );
 
     let stripped = strip_comments(input);
-
     assert!(stripped.contains("int a = 1; "));
     assert!(stripped.contains("\"escaped \\\" // not comment /* still string */ \\\"\""));
     assert!(stripped.contains("1'000'000 + 1'000;"));
@@ -46,12 +49,12 @@ fn strip_comments_handles_literals_separators_and_raw_strings() {
     }
 }
 
-/// Verifies `Minifier::minify` preserves literals and keywords, avoids preprocessor collisions,
-/// emits generated `#define` macros after the last `#include`, prevents punctuation collisions,
-/// and produces C++ code that compiles and runs cleanly.
+/// verifies minification preserves language tokens, avoids macro collisions, and compiles
+/// generated output with representative operator spacing.
 #[test]
-fn minifier_preserves_tokens_prevents_collisions_and_runs_end_to_end() {
+fn minifier_compiles() {
     let workspace = TempWorkspace::new("argo_int_minify");
+
     let source = concat!(
         "#include <iostream>\n",
         "#include <string>\n",
@@ -79,6 +82,7 @@ fn minifier_preserves_tokens_prevents_collisions_and_runs_end_to_end() {
     let minified = Minifier::minify(source);
 
     let last_include = minified.rfind("#include <string>").unwrap();
+
     let first_define = minified.find("#define Z2 ").unwrap();
     assert!(first_define > last_include);
     assert!(!minified.contains("#define Z0 "));
@@ -99,19 +103,20 @@ fn minifier_preserves_tokens_prevents_collisions_and_runs_end_to_end() {
     assert_eq!(stdout, "36|3000000|//keep/*keep*/\n");
 }
 
-/// Verifies `Bundler` with `BundleStrategyKind::TreeSitter` shakes unused items, preserves
-/// transitive dependencies, namespaces, include-guarded nested headers, and live operator
-/// overloads, and compiles and executes cleanly with `g++ -std=c++20`.
+/// verifies tree-based bundling retains dependencies and live operators while removing
+/// unreachable declarations, then compiles and runs the resulting translation unit.
 #[test]
-fn tree_sitter_bundler_shakes_unused_code_and_compiles_end_to_end() {
+fn tree_bundle() {
     let workspace = TempWorkspace::new("argo_int_ts_bundle");
+
     let include_dir = workspace.path.join("include");
     fs::create_dir_all(&include_dir).unwrap();
 
     let math_h = include_dir.join("math_core.hpp");
-    let geom_h = include_dir.join("geom.hpp");
-    let main_cpp = workspace.path.join("main.cpp");
 
+    let geom_h = include_dir.join("geom.hpp");
+
+    let main_cpp = workspace.path.join("main.cpp");
     fs::write(
         &math_h,
         concat!(
@@ -125,7 +130,6 @@ fn tree_sitter_bundler_shakes_unused_code_and_compiles_end_to_end() {
         ),
     )
     .unwrap();
-
     fs::write(
         &geom_h,
         concat!(
@@ -154,7 +158,6 @@ fn tree_sitter_bundler_shakes_unused_code_and_compiles_end_to_end() {
         ),
     )
     .unwrap();
-
     fs::write(
         &main_cpp,
         concat!(
@@ -171,10 +174,10 @@ fn tree_sitter_bundler_shakes_unused_code_and_compiles_end_to_end() {
     .unwrap();
 
     let bundler = Bundler::new(vec![include_dir]);
+
     let bundled = bundler
         .bundle_with(&main_cpp, BundleStrategyKind::TreeSitter)
         .expect("tree-sitter bundling should succeed");
-
     assert!(bundled.contains("namespace algo"));
     assert!(bundled.contains("scale_value"));
     assert!(bundled.contains("struct Vec2"));
@@ -188,14 +191,13 @@ fn tree_sitter_bundler_shakes_unused_code_and_compiles_end_to_end() {
     assert_eq!(stdout, "8,6\n");
 }
 
-/// Verifies `Bundler` with `BundleStrategyKind::Topological` emits dependencies in deterministic
-/// post-order and returns an explicit error when a circular `#include` graph is encountered.
+/// verifies dependency post-order is deterministic and circular dependencies return errors.
 #[test]
-fn topological_bundler_inlines_post_order_and_rejects_cycles() {
+fn topological_order() {
     let workspace = TempWorkspace::new("argo_int_topo_bundle");
+
     let inc = workspace.path.join("inc");
     fs::create_dir_all(&inc).unwrap();
-
     fs::write(inc.join("base.hpp"), "int base_fn() { return 1; }\n").unwrap();
     fs::write(
         inc.join("left.hpp"),
@@ -207,6 +209,7 @@ fn topological_bundler_inlines_post_order_and_rejects_cycles() {
         "#include \"base.hpp\"\nint right_fn() { return base_fn() + 2; }\n",
     )
     .unwrap();
+
     let main_cpp = workspace.path.join("main.cpp");
     fs::write(
         &main_cpp,
@@ -215,20 +218,21 @@ fn topological_bundler_inlines_post_order_and_rejects_cycles() {
     .unwrap();
 
     let bundler = Bundler::new(vec![inc.clone()]);
+
     let bundled = bundler
         .bundle_with(&main_cpp, BundleStrategyKind::Topological)
         .expect("topological bundling should succeed");
-
     let base_pos = bundled.find("base_fn").unwrap();
-    let left_pos = bundled.find("left_fn").unwrap();
-    let right_pos = bundled.find("right_fn").unwrap();
-    let main_pos = bundled.find("int main()").unwrap();
 
+    let left_pos = bundled.find("left_fn").unwrap();
+
+    let right_pos = bundled.find("right_fn").unwrap();
+
+    let main_pos = bundled.find("int main()").unwrap();
     assert_eq!(bundled.matches("base_fn() {").count(), 1);
     assert!(base_pos < left_pos);
     assert!(left_pos < right_pos);
     assert!(right_pos < main_pos);
-
     fs::write(
         inc.join("cycle_a.hpp"),
         "#include \"cycle_b.hpp\"\nint ca() { return 1; }\n",
@@ -239,6 +243,7 @@ fn topological_bundler_inlines_post_order_and_rejects_cycles() {
         "#include \"cycle_a.hpp\"\nint cb() { return 2; }\n",
     )
     .unwrap();
+
     let cycle_main = workspace.path.join("cycle_main.cpp");
     fs::write(&cycle_main, "#include \"cycle_a.hpp\"\nint main() {}\n").unwrap();
 
@@ -248,15 +253,16 @@ fn topological_bundler_inlines_post_order_and_rejects_cycles() {
     assert!(cycle_err.to_string().contains("Circular #include"));
 }
 
-/// Verifies `Bundler::verify_bundle` succeeds on valid C++ source and returns an error on
-/// syntactically or semantically malformed C++.
+/// verifies compiler-based bundle validation accepts valid source and rejects malformed input.
 #[test]
-fn verify_bundle_accepts_valid_and_rejects_malformed_cpp() {
+fn verify_cpp() {
     let config = Configuration::default();
+
     let valid = "#include <iostream>\nint main() { std::cout << 42; return 0; }\n";
     assert!(Bundler::verify_bundle(valid, &config).is_ok());
 
     let malformed = "int main() { return undefined_symbol_xyz; }\n";
+
     let err = Bundler::verify_bundle(malformed, &config)
         .expect_err("malformed C++ should fail bundle syntax verification");
     assert!(
@@ -265,11 +271,12 @@ fn verify_bundle_accepts_valid_and_rejects_malformed_cpp() {
     );
 }
 
-/// Verifies `Minifier::minify` places generated `#define` directives before code and outside
-/// mid-file conditional `#include` blocks so both branches compile and execute cleanly.
+/// verifies generated macros remain before source code and outside conditional include blocks
+/// in both compile-time branches.
 #[test]
-fn minifier_handles_late_conditional_includes_for_both_branches() {
+fn minifier_conditionals() {
     let workspace = TempWorkspace::new("argo_int_late_cond");
+
     let source = concat!(
         "#include <iostream>\n",
         "#if defined(__GNUC__) || defined(__clang__)\n",
@@ -300,7 +307,9 @@ fn minifier_handles_late_conditional_includes_for_both_branches() {
     );
 
     let minified = Minifier::minify(source);
+
     let code_pos = minified.find("namespace").unwrap();
+
     let cond_pos = minified.find("#if defined(SIMULATE_WIN32)").unwrap();
 
     let define_matches: Vec<_> = minified.match_indices("#define Z").collect();
@@ -314,6 +323,7 @@ fn minifier_handles_late_conditional_includes_for_both_branches() {
     assert_eq!(posix_out, "63|202\n");
 
     let win_source = format!("#define SIMULATE_WIN32 1\n{minified}");
+
     let win_out = compile_run(&workspace.path, "late_cond_win", &win_source);
     assert_eq!(win_out, "63|101\n");
 }
