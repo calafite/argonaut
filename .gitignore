@@ -1,5 +1,6 @@
 /target
 /SPECS.md
+/BUNDLER_SPECS.md
 /STYLE.md
 __pycache__/
 *.pyc
