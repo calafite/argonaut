@@ -4,6 +4,7 @@
 """coordinate profiler modules and preserve direct script imports."""
 
 import importlib
+import importlib.util
 import os
 import sys
 import tempfile

@@ -169,6 +169,19 @@ class ProfilerModuleTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_bare_start(self):
+        """load the facade without site so implicit submodule imports fail."""
+        result = subprocess.run(  # noqa: S603, RUF100
+            [sys.executable, "-S", "-B", str(PROFILER_PATH)],
+            capture_output=True,
+            text=True,
+            check=False,
+            shell=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("@@ARGO_ERR@@Insufficient arguments", result.stdout)
+
     def test_domains(self):
         """expose perf, MCA, and report operations from their own modules."""
         self.assertTrue(callable(self.perf.run_perf))
