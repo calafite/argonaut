@@ -1,8 +1,8 @@
 // author: Walter Linhares
 // created: 2026-12-19
-// modified: 2026-12-19
+// modified: 2026-12-20
 //! argument types for bundling, formatting, profiling, diagnostics, and compilation databases.
-use crate::bundler::{BundleOptions, BundleStrategyKind, Bundler};
+use crate::bundler::{BundleOptions, BundleStrategyKind, Bundler, MinifyLevel};
 use crate::config::settings::Configuration;
 use crate::core::compdb::CompDb;
 use crate::core::doctor::Doctor;
@@ -44,8 +44,12 @@ pub struct BundleArgs {
     pub minify: bool,
 
     /// header resolution strategy used during bundling.
-    #[arg(long, value_enum, default_value_t = BundleStrategyKind::TreeSitter, help = "Header bundling strategy to apply (`tree-sitter` or `topological`)")]
-    pub strategy: BundleStrategyKind,
+    #[arg(
+        long,
+        value_enum,
+        help = "Header bundling strategy (`tree-sitter`, `clang`, `topological`, or `auto`)"
+    )]
+    pub strategy: Option<BundleStrategyKind>,
 
     /// checks the generated bundle for validity.
     #[arg(
@@ -67,19 +71,67 @@ pub struct BundleArgs {
         help = "Copy the final bundled source code to the system clipboard"
     )]
     pub copy: bool,
+
+    /// keeps all entry-file declarations without shaking.
+    #[arg(
+        long,
+        help = "Keep all entry-file top-level declarations without shaking"
+    )]
+    pub keep_entry: bool,
+
+    /// keeps all methods inside retained structs and classes.
+    #[arg(long, help = "Keep all methods inside retained structs and classes")]
+    pub keep_methods: bool,
+
+    /// retains standard C++ headers even when `<bits/stdc++.h>` is present.
+    #[arg(
+        long,
+        help = "Keep standard C++ headers even when `<bits/stdc++.h>` is present"
+    )]
+    pub no_dedup_includes: bool,
+
+    /// minification profile applied when minifying.
+    #[arg(
+        long,
+        value_enum,
+        help = "Minification profile (`standard` or `aggressive`)"
+    )]
+    pub minify_level: Option<MinifyLevel>,
+
+    /// enables aggressive minification and implies `--minify`.
+    #[arg(long, help = "Enable aggressive minification (implies `--minify`)")]
+    pub aggressive_minify: bool,
+
+    /// allows fallback to `tree-sitter` if `clang++` is unavailable.
+    #[arg(long, help = "Fall back to `tree-sitter` if `clang++` is unavailable")]
+    pub fallback: bool,
 }
 
 impl BundleArgs {
     /// executes the `bundle` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
+        let strategy = self.strategy.unwrap_or(config.bundle.strategy);
+        let strip_local = self.strip_local || config.bundle.strip_local;
+        let minify = self.minify || self.aggressive_minify;
+        let minify_level = if self.aggressive_minify {
+            Some(MinifyLevel::Aggressive)
+        } else {
+            self.minify_level.or(Some(config.bundle.minify_level))
+        };
+
         let options = BundleOptions {
             out: self.out,
             include_dirs: self.include_dirs,
-            minify: self.minify,
-            strategy: self.strategy,
+            minify,
+            strategy,
             verify: self.verify,
-            strip_local: self.strip_local,
+            strip_local,
             copy: self.copy,
+            keep_entry: self.keep_entry,
+            keep_methods: self.keep_methods,
+            no_dedup_includes: self.no_dedup_includes,
+            minify_level,
+            fallback: self.fallback,
         };
         Bundler::execute_bundle(&self.file, options, config)
     }

@@ -1,10 +1,13 @@
 // author: Walter Linhares
 // created: 2026-12-06
-// modified: 2026-12-19
+// modified: 2026-12-20
 /// shared integration fixtures for workspace and cleanup flows.
 mod common;
 
-use argonaut::config::settings::{BuildConfig, ConfigManager, Configuration, ScaffoldConfig};
+use argonaut::bundler::{BundleStrategyKind, MinifyLevel};
+use argonaut::config::settings::{
+    BuildConfig, BundleConfig, ConfigManager, Configuration, ScaffoldConfig,
+};
 use argonaut::core::clean::{CleanOptions, Cleaner};
 use argonaut::core::doctor::{Doctor, ToolStatus};
 use common::TempWorkspace;
@@ -224,6 +227,12 @@ fn config_setup() {
             std: 23,
             log_file: true,
             pch: true,
+        },
+        bundle: BundleConfig {
+            strategy: BundleStrategyKind::Auto,
+            strip_local: true,
+            minify_level: MinifyLevel::Aggressive,
+            clang_compiler: Some("clang++-18".to_string()),
         },
     };
 

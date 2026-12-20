@@ -1,6 +1,7 @@
 // author: Walter Linhares
 // created: 2026-06-05
-// modified: 2026-12-19
+// modified: 2026-12-20
+use crate::bundler::{BundleStrategyKind, MinifyLevel};
 use crate::utils::paths::PathUtilities;
 use crate::utils::ui::Ui;
 use anyhow::{Context, Result, bail};
@@ -22,6 +23,27 @@ pub struct Configuration {
     /// settings governing C++ compilation, include paths, and logging.
     #[serde(default)]
     pub build: BuildConfig,
+    /// settings governing header bundling and minification defaults.
+    #[serde(default)]
+    pub bundle: BundleConfig,
+}
+
+/// configuration options for `argo bundle` defaults.
+#[derive(Deserialize, Serialize, Default, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BundleConfig {
+    /// default header bundling strategy (`tree-sitter`, `clang`, `topological`, or `auto`).
+    #[serde(default)]
+    pub strategy: BundleStrategyKind,
+    /// default value for `--strip-local` when the CLI flag is omitted.
+    #[serde(default)]
+    pub strip_local: bool,
+    /// default minification profile (`standard` or `aggressive`).
+    #[serde(default)]
+    pub minify_level: MinifyLevel,
+    /// optional compiler command override for `--strategy clang`.
+    #[serde(default)]
+    pub clang_compiler: Option<String>,
 }
 
 /// configuration options for problem workspace scaffolding.
@@ -187,7 +209,8 @@ impl ConfigManager {
 /// tests configuration deserialization, defaults, and failure handling.
 #[cfg(test)]
 mod tests {
-    use super::{BuildConfig, Configuration};
+    use super::{BuildConfig, BundleConfig, Configuration};
+    use crate::bundler::{BundleStrategyKind, MinifyLevel};
     use crate::utils::temp::TempDir;
 
     /// unknown root configuration keys are rejected.
@@ -210,6 +233,40 @@ mod tests {
         let result =
             toml::from_str::<Configuration>("[scaffold]\nshort_name = false\nunexpected = true");
         assert!(result.is_err());
+    }
+
+    /// unknown bundle configuration keys are rejected.
+    #[test]
+    fn bundle_unknown() {
+        let result = toml::from_str::<Configuration>("[bundle]\nunexpected = true");
+        assert!(result.is_err());
+    }
+
+    /// valid `[bundle]` configuration values and defaults parse cleanly.
+    #[test]
+    fn bundle_known() {
+        let default_bundle = BundleConfig::default();
+        assert_eq!(default_bundle.strategy, BundleStrategyKind::TreeSitter);
+        assert!(!default_bundle.strip_local);
+        assert_eq!(default_bundle.minify_level, MinifyLevel::Standard);
+        assert_eq!(default_bundle.clang_compiler, None);
+
+        let configuration = toml::from_str::<Configuration>(
+            r#"[bundle]
+strategy = "clang"
+strip_local = true
+minify_level = "aggressive"
+clang_compiler = "clang++-18""#,
+        )
+        .expect("known bundle configuration keys should parse");
+
+        assert_eq!(configuration.bundle.strategy, BundleStrategyKind::Clang);
+        assert!(configuration.bundle.strip_local);
+        assert_eq!(configuration.bundle.minify_level, MinifyLevel::Aggressive);
+        assert_eq!(
+            configuration.bundle.clang_compiler.as_deref(),
+            Some("clang++-18")
+        );
     }
 
     /// known configuration keys retain their defaults and parsed values.

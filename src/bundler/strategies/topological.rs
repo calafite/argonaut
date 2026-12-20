@@ -1,9 +1,11 @@
 // author: Walter Linhares
 // created: 2026-06-23
-// modified: 2026-12-19
+// modified: 2026-12-20
 
 use super::BundleStrategy;
 use crate::bundler::comment::strip_comments;
+use crate::bundler::hygiene::BundleHygiene;
+use crate::bundler::local_strip::LocalStripper;
 use crate::bundler::resolver::{Resolver, parse_include};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
@@ -21,6 +23,9 @@ pub struct TopologicalInliner {
 
     /// unresolved system targets collected for the bundle header.
     system_includes: HashSet<String>,
+
+    /// whether `#ifdef LOCAL` / `#ifndef LOCAL` blocks are stripped before parsing.
+    strip_local: bool,
 }
 
 /// supplies an empty starting state for dependency inlining.
@@ -34,10 +39,16 @@ impl Default for TopologicalInliner {
 impl TopologicalInliner {
     /// creates an empty topological inliner state.
     pub fn new() -> Self {
+        Self::with_strip(false)
+    }
+
+    /// creates an empty topological inliner state configured with pre-parse local stripping.
+    pub fn with_strip(strip_local: bool) -> Self {
         Self {
             emitted: HashSet::new(),
             call_stack: HashSet::new(),
             system_includes: HashSet::new(),
+            strip_local,
         }
     }
 
@@ -58,9 +69,14 @@ impl TopologicalInliner {
         let read_err = || format!("Failed to read source: {}", full_path.display());
 
         let raw_content = fs::read_to_string(&full_path).with_context(read_err)?;
+        let source_content = if self.strip_local {
+            LocalStripper::strip_local(&raw_content)
+        } else {
+            raw_content
+        };
 
-        let clean_content = strip_comments(&raw_content);
-        for (raw_line, clean_line) in raw_content.lines().zip(clean_content.lines()) {
+        let clean_content = strip_comments(&source_content);
+        for (raw_line, clean_line) in source_content.lines().zip(clean_content.lines()) {
             self.process_line(raw_line, clean_line, &full_path, resolver, output)?;
         }
         self.call_stack.remove(&full_path);
@@ -129,8 +145,6 @@ impl BundleStrategy for TopologicalInliner {
         }
         bundle_text.push('\n');
         bundle_text.push_str(&body);
-        Ok(bundle_text
-            .replace("\n\n\n\n", "\n\n")
-            .replace("\n\n\n", "\n\n"))
+        Ok(BundleHygiene::collapse_blanks(&bundle_text))
     }
 }

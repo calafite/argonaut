@@ -1,10 +1,10 @@
 // author: Walter Linhares
 // created: 2026-12-06
-// modified: 2026-12-19
+// modified: 2026-12-20
 
 mod common;
 
-use argonaut::config::settings::{BuildConfig, Configuration, ScaffoldConfig};
+use argonaut::config::settings::{BuildConfig, BundleConfig, Configuration, ScaffoldConfig};
 use argonaut::core::compdb::{CompDb, CompileCommandEntry};
 use argonaut::core::compiler::BuildArguments;
 use argonaut::core::pch::PchManager;
@@ -250,6 +250,7 @@ fn compdb_roundtrip() {
             log_file: false,
             pch: false,
         },
+        bundle: BundleConfig::default(),
     };
 
     let entries = CompDb::generate(root, None, &config).expect("compdb generation should succeed");

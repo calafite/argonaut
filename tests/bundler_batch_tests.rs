@@ -1,6 +1,6 @@
 // author: Walter Linhares
 // created: 2026-12-06
-// modified: 2026-12-19
+// modified: 2026-12-20
 
 mod common;
 
@@ -261,6 +261,7 @@ fn strip_bundle() {
         verify: true,
         strip_local: true,
         copy: false,
+        ..BundleOptions::default()
     };
 
     let config = Configuration::default();

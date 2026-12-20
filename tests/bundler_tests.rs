@@ -1,12 +1,12 @@
 // author: Walter Linhares
 // created: 2026-12-06
-// modified: 2026-12-19
+// modified: 2026-12-20
 
 mod common;
 
 use argonaut::bundler::comment::strip_comments;
 use argonaut::bundler::minify::Minifier;
-use argonaut::bundler::{BundleStrategyKind, Bundler};
+use argonaut::bundler::{BundleOptions, BundleStrategyKind, Bundler};
 use argonaut::config::settings::Configuration;
 use common::{TempWorkspace, compile_run};
 use std::fs;
@@ -326,4 +326,151 @@ fn minifier_conditionals() {
 
     let win_out = compile_run(&workspace.path, "late_cond_win", &win_source);
     assert_eq!(win_out, "63|101\n");
+}
+
+/// verifies pre-parse `--strip-local` prevents debug headers and calls inside `#ifdef LOCAL`
+/// from leaking into the bundle.
+#[test]
+fn preparse_local() {
+    let workspace = TempWorkspace::new("argo_int_preparse_local");
+    let inc = workspace.path.join("inc");
+    fs::create_dir_all(&inc).unwrap();
+
+    fs::write(
+        inc.join("dbg.hpp"),
+        "#include <cassert>\nvoid dbg_print() { assert(false); }\n",
+    )
+    .unwrap();
+    fs::write(
+        inc.join("math.hpp"),
+        concat!(
+            "#ifdef LOCAL\n",
+            "int secret_debug_math() { return 999; }\n",
+            "#endif\n",
+            "int live_math() { return 42; }\n",
+        ),
+    )
+    .unwrap();
+
+    let main_cpp = workspace.path.join("main.cpp");
+    fs::write(
+        &main_cpp,
+        concat!(
+            "#include <iostream>\n",
+            "#include \"math.hpp\"\n",
+            "#ifdef LOCAL\n",
+            "#include \"dbg.hpp\"\n",
+            "#endif\n",
+            "int main() {\n",
+            "#ifdef LOCAL\n",
+            "    dbg_print();\n",
+            "    std::cout << secret_debug_math();\n",
+            "#endif\n",
+            "    std::cout << live_math() << '\\n';\n",
+            "    return 0;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let bundler = Bundler::new(vec![inc]);
+    let options = BundleOptions {
+        strip_local: true,
+        strategy: BundleStrategyKind::TreeSitter,
+        ..BundleOptions::default()
+    };
+    let bundled = bundler
+        .bundle_configured(&main_cpp, &options, &Configuration::default())
+        .expect("pre-parse strip-local bundle should succeed");
+
+    assert!(bundled.contains("live_math"));
+    assert!(!bundled.contains("dbg_print"));
+    assert!(!bundled.contains("secret_debug_math"));
+    assert!(!bundled.contains("<cassert>"));
+
+    let stdout = compile_run(&workspace.path, "preparse_local", &bundled);
+    assert_eq!(stdout, "42\n");
+}
+
+/// verifies header `#define` macro shaking, `#undef` retention, system include pruning,
+/// `<bits/stdc++.h>` deduplication, and library comment hygiene end to end.
+#[test]
+fn shared_passes() {
+    let workspace = TempWorkspace::new("argo_int_shared_passes");
+    let inc = workspace.path.join("inc");
+    fs::create_dir_all(&inc).unwrap();
+
+    fs::write(
+        inc.join("dead.hpp"),
+        concat!("#include <map>\n", "int completely_dead() { return 1; }\n",),
+    )
+    .unwrap();
+
+    fs::write(
+        inc.join("macros.hpp"),
+        concat!(
+            "#include <vector>\n",
+            "#include <unistd.h>\n",
+            "#define UNUSED_MAC 123\n",
+            "#undef UNUSED_MAC\n",
+            "#define ADD_ONE(val) ((val) + 1)\n",
+            "#define DOUBLE_NEXT(val) (ADD_ONE(val) * 2)\n",
+            "#undef ADD_ONE\n",
+            "// helper comment that should be stripped\n",
+            "int val() { return 9999; }\n",
+            "int live_value() {\n",
+            "    /* internal comment */\n",
+            "    return DOUBLE_NEXT(20);\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let main_cpp = workspace.path.join("main.cpp");
+    fs::write(
+        &main_cpp,
+        concat!(
+            "#include <bits/stdc++.h>\n",
+            "#include \"dead.hpp\"\n",
+            "#include \"macros.hpp\"\n",
+            "int main() {\n",
+            "    std::cout << live_value() << '\\n';\n",
+            "    return 0;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let bundler = Bundler::new(vec![inc]);
+    let dedup_options = BundleOptions {
+        strategy: BundleStrategyKind::TreeSitter,
+        ..BundleOptions::default()
+    };
+    let bundled = bundler
+        .bundle_configured(&main_cpp, &dedup_options, &Configuration::default())
+        .expect("shared passes bundle should succeed");
+
+    assert!(bundled.contains("<bits/stdc++.h>"));
+    assert!(bundled.contains("<unistd.h>"));
+    assert!(!bundled.contains("<map>"));
+    assert!(!bundled.contains("<vector>"));
+    assert!(bundled.contains("ADD_ONE"));
+    assert!(bundled.contains("DOUBLE_NEXT"));
+    assert!(bundled.contains("#undef ADD_ONE"));
+    assert!(!bundled.contains("UNUSED_MAC"));
+    assert!(!bundled.contains("int val()"));
+    assert!(!bundled.contains("helper comment"));
+    assert!(!bundled.contains("internal comment"));
+    assert!(!bundled.contains("\n\n\n"));
+
+    let keep_options = BundleOptions {
+        strategy: BundleStrategyKind::TreeSitter,
+        no_dedup_includes: true,
+        ..BundleOptions::default()
+    };
+    let kept_std = bundler
+        .bundle_configured(&main_cpp, &keep_options, &Configuration::default())
+        .expect("no-dedup bundle should succeed");
+    assert!(kept_std.contains("<vector>"));
+    assert!(!kept_std.contains("<map>"));
 }

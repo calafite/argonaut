@@ -1,11 +1,16 @@
 // author: Walter Linhares
 // created: 2026-06-23
-// modified: 2026-12-19
+// modified: 2026-12-20
 
 use super::super::*;
 use super::BundleStrategy;
 use crate::bundler::comment::strip_comments;
+use crate::bundler::hygiene::BundleHygiene;
+use crate::bundler::includes::{IncludeEntry, IncludePruner};
 use crate::bundler::lexer::LexUtil;
+use crate::bundler::local_strip::LocalStripper;
+use crate::bundler::macros::{MacroBlock, MacroShaker};
+use crate::bundler::options::ShakeOptions;
 use crate::bundler::resolver::{Resolver, parse_include};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -31,14 +36,23 @@ struct CodeBlock {
     /// using declarations).
     always_keep: bool,
 
-    /// whether this block defines a macro.
+    /// whether this block defines or undefines a macro.
     is_macro: bool,
+
+    /// whether this block is an `#undef` directive.
+    is_undef: bool,
+
+    /// macro identifier name when `is_macro` is true.
+    macro_name: Option<String>,
 
     /// whether this block defines an overloaded C++ operator.
     is_operator: bool,
 
     /// enclosing namespace stack at the point where this block was declared.
     namespaces: Vec<String>,
+
+    /// canonical path of the header file containing this block.
+    source_file: PathBuf,
 }
 
 /// bundles C++ translation units using Tree-sitter AST parsing and reachability-based
@@ -47,11 +61,14 @@ pub struct TreeSitterShaker {
     /// canonical paths of headers already parsed so diamond includes are processed once.
     visited_files: HashSet<PathBuf>,
 
-    /// unresolved system targets collected for the bundle header.
-    system_includes: HashSet<String>,
+    /// unresolved system targets collected alongside provenance and conditional context.
+    system_includes: Vec<IncludeEntry>,
 
     /// ordered top-level blocks collected from all resolved local headers.
     library_blocks: Vec<CodeBlock>,
+
+    /// dead-code elimination scope flags controlling local stripping and deduplication.
+    options: ShakeOptions,
 }
 
 /// supplies an empty starting state for tree-based bundling.
@@ -63,12 +80,18 @@ impl Default for TreeSitterShaker {
 }
 
 impl TreeSitterShaker {
-    /// creates an empty tree-sitter shaker instance.
+    /// creates an empty tree-sitter shaker instance with default shake options.
     pub fn new() -> Self {
+        Self::with_options(ShakeOptions::default())
+    }
+
+    /// creates an empty tree-sitter shaker instance configured with `options`.
+    pub fn with_options(options: ShakeOptions) -> Self {
         Self {
             visited_files: HashSet::new(),
-            system_includes: HashSet::new(),
+            system_includes: Vec::new(),
             library_blocks: Vec::new(),
+            options,
         }
     }
 
@@ -84,12 +107,19 @@ impl TreeSitterShaker {
             return Ok(());
         }
 
-        let source = match fs::read(&full_path) {
+        let raw_bytes = match fs::read(&full_path) {
             Ok(bytes) => bytes,
             Err(err) => {
                 let read_err = || format!("Failed to read header: {}", full_path.display());
                 return Err(err).with_context(read_err);
             }
+        };
+
+        let source = if self.options.strip_local {
+            let raw_text = String::from_utf8_lossy(&raw_bytes);
+            LocalStripper::strip_local(&raw_text).into_bytes()
+        } else {
+            raw_bytes
         };
 
         let tree = parser
@@ -201,31 +231,72 @@ impl TreeSitterShaker {
                 self.collect_header(&resolved, resolver, parser)?;
             } else {
                 let formatted = BundleUtilities::format_include(&include.path, include.is_quote);
-                self.system_includes.insert(formatted);
+                self.system_includes.push(IncludeEntry {
+                    header: formatted,
+                    source_file: full_path.to_path_buf(),
+                    conditional: false,
+                });
             }
 
             return Ok(());
         }
 
-        let macro_def = kind == "preproc_def" || kind == "preproc_function_def";
-
-        let always_keep = kind.starts_with("preproc_") || kind == "using_declaration";
+        let parsed_macro = if kind.starts_with("preproc_") {
+            MacroShaker::parse_directive(block_text, self.library_blocks.len())
+        } else {
+            None
+        };
 
         let is_operator = BundleUtilities::has_operator(child);
+        let (is_macro, is_undef, macro_name, always_keep, defined, referenced) = match parsed_macro
+        {
+            Some(macro_block) => {
+                let defined = if macro_block.is_undef {
+                    Vec::new()
+                } else {
+                    vec![macro_block.name.clone()]
+                };
+                (
+                    true,
+                    macro_block.is_undef,
+                    Some(macro_block.name),
+                    macro_block.always_keep,
+                    defined,
+                    macro_block.refs,
+                )
+            }
+            None => (
+                false,
+                false,
+                None,
+                kind.starts_with("preproc_") || kind == "using_declaration",
+                BundleUtilities::declared_symbols(child, source),
+                BundleUtilities::referenced_symbols(child, source),
+            ),
+        };
 
-        let defined = BundleUtilities::declared_symbols(child, source);
-
-        let referenced = BundleUtilities::referenced_symbols(child, source);
         self.library_blocks.push(CodeBlock {
             raw_text: block_text.to_string(),
             defined_symbols: defined,
             referenced_symbols: referenced,
             always_keep,
-            is_macro: macro_def,
+            is_macro,
+            is_undef,
+            macro_name,
             is_operator,
             namespaces: current_ns.clone(),
+            source_file: full_path.to_path_buf(),
         });
         Ok(())
+    }
+
+    /// extracts the directive keyword from a trimmed preprocessor line when present.
+    fn directive_word(trimmed: &str) -> Option<&str> {
+        let rest = trimmed.strip_prefix('#')?.trim_start_matches([' ', '\t']);
+        let len = rest
+            .find(|character: char| !LexUtil::is_ident(character))
+            .unwrap_or(rest.len());
+        if len == 0 { None } else { Some(&rest[..len]) }
     }
 
     /// collects local dependencies and returns the remaining entry source lines
@@ -238,15 +309,28 @@ impl TreeSitterShaker {
         parser: &mut Parser,
     ) -> Result<Vec<String>> {
         let mut main_lines = Vec::new();
+        let mut cond_depth = 0usize;
         for line in entry_clean.lines() {
             let trimmed = line.trim();
+            if let Some(keyword) = Self::directive_word(trimmed) {
+                if matches!(keyword, "if" | "ifdef" | "ifndef") {
+                    cond_depth += 1;
+                } else if keyword == "endif" {
+                    cond_depth = cond_depth.saturating_sub(1);
+                }
+            }
+
             if let Some(include) = parse_include(trimmed) {
                 if let Some(resolved) = resolver.resolve(&include, entry_path) {
                     self.collect_header(&resolved, resolver, parser)?;
                 } else {
                     let formatted =
                         BundleUtilities::format_include(&include.path, include.is_quote);
-                    self.system_includes.insert(formatted);
+                    self.system_includes.push(IncludeEntry {
+                        header: formatted,
+                        source_file: entry_path.to_path_buf(),
+                        conditional: cond_depth > 0,
+                    });
                 }
             } else if !trimmed.starts_with("#pragma once") {
                 main_lines.push(line.to_string());
@@ -256,22 +340,55 @@ impl TreeSitterShaker {
         Ok(main_lines)
     }
 
-    /// collects the initial seed set of symbols referenced by the entry file and non-macro
-    /// unconditionally retained header blocks.
-    fn find_alive(&self, entry_bytes: &[u8], parser: &mut Parser) -> Result<HashSet<String>> {
-        let main_tree = parser
-            .parse(entry_bytes, None)
-            .context("Failed to parse main entry file")?;
-        let mut alive = BundleUtilities::referenced_symbols(main_tree.root_node(), entry_bytes);
+    /// collects the initial seed set of symbols referenced by the entry file and unconditionally
+    /// retained header blocks.
+    fn find_alive(&self, entry_refs: &HashSet<String>) -> HashSet<String> {
+        let mut alive = entry_refs.clone();
         for block in &self.library_blocks {
-            if block.always_keep && !block.is_macro {
+            if block.always_keep {
                 for reference in &block.referenced_symbols {
                     alive.insert(reference.clone());
                 }
             }
         }
 
-        Ok(alive)
+        alive
+    }
+
+    /// runs fixed-point macro shaking seeded by entry references and surviving non-macro blocks.
+    fn shake_macros(
+        &self,
+        entry_refs: &HashSet<String>,
+        alive: &HashSet<String>,
+        kept_ops: &HashSet<usize>,
+    ) -> HashSet<usize> {
+        let mut seed_refs = entry_refs.clone();
+        let mut macro_blocks = Vec::new();
+        for (index, block) in self.library_blocks.iter().enumerate() {
+            if block.is_macro {
+                macro_blocks.push(MacroBlock {
+                    index,
+                    name: block.macro_name.clone().unwrap_or_default(),
+                    is_undef: block.is_undef,
+                    always_keep: block.always_keep,
+                    refs: block.referenced_symbols.clone(),
+                });
+            } else {
+                let is_kept = block.always_keep
+                    || kept_ops.contains(&index)
+                    || block
+                        .defined_symbols
+                        .iter()
+                        .any(|symbol| alive.contains(symbol));
+                if is_kept {
+                    for reference in &block.referenced_symbols {
+                        seed_refs.insert(reference.clone());
+                    }
+                }
+            }
+        }
+
+        MacroShaker::shake(&macro_blocks, &seed_refs)
     }
 
     /// expands referenced symbols breadth-first until dependencies stop growing.
@@ -344,9 +461,47 @@ impl TreeSitterShaker {
     fn reassemble(
         &self,
         main_lines: &[String],
+        entry_path: &Path,
         alive: &HashSet<String>,
         kept_ops: &HashSet<usize>,
+        kept_macros: &HashSet<usize>,
     ) -> String {
+        let mut live_files = HashSet::new();
+        live_files.insert(entry_path.to_path_buf());
+
+        let mut kept_blocks = Vec::new();
+        for (index, block) in self.library_blocks.iter().enumerate() {
+            let is_alive = if block.is_macro {
+                kept_macros.contains(&index)
+            } else {
+                block.always_keep
+                    || kept_ops.contains(&index)
+                    || block
+                        .defined_symbols
+                        .iter()
+                        .any(|symbol| alive.contains(symbol))
+            };
+            if !is_alive {
+                continue;
+            }
+
+            let clean_block = BundleHygiene::strip_block(&block.raw_text);
+            let trimmed_block = clean_block.trim();
+            if trimmed_block.is_empty() {
+                continue;
+            }
+
+            live_files.insert(block.source_file.clone());
+            kept_blocks.push((&block.namespaces, trimmed_block.to_string()));
+        }
+
+        let pruned_includes = IncludePruner::prune(
+            &self.system_includes,
+            &live_files,
+            entry_path,
+            self.options.dedup_includes,
+        );
+
         let mut output = String::new();
         output
             .push_str("// ====================================================================\n");
@@ -355,59 +510,48 @@ impl TreeSitterShaker {
             "// ====================================================================\n\n",
         );
 
-        let mut sorted: Vec<_> = self.system_includes.iter().cloned().collect();
-        sorted.sort();
-        for symbol in sorted {
-            output.push_str(&format!("#include {}\n", symbol));
+        for header in pruned_includes {
+            output.push_str(&format!("#include {}\n", header));
         }
 
         output.push('\n');
 
         let mut current_ns: Vec<String> = Vec::new();
-        for (idx, block) in self.library_blocks.iter().enumerate() {
-            let is_alive = block.always_keep
-                || kept_ops.contains(&idx)
-                || block
-                    .defined_symbols
-                    .iter()
-                    .any(|symbol| alive.contains(symbol));
-            if is_alive && !block.raw_text.is_empty() {
-                let target_ns = &block.namespaces;
-
-                let mut common_len = 0usize;
-                for (curr, target) in current_ns.iter().zip(target_ns.iter()) {
-                    if curr == target {
-                        common_len += 1;
-                    } else {
-                        break;
-                    }
+        for (target_ns, block_text) in kept_blocks {
+            let mut common_len = 0usize;
+            for (curr, target) in current_ns.iter().zip(target_ns.iter()) {
+                if curr == target {
+                    common_len += 1;
+                } else {
+                    break;
                 }
-
-                while current_ns.len() > common_len {
-                    current_ns.pop();
-                    output.push_str("}\n");
-                }
-
-                for space in target_ns.iter().skip(common_len) {
-                    if space.is_empty() {
-                        output.push_str("namespace {\n");
-                    } else {
-                        output.push_str(&format!("namespace {} {{\n", space));
-                    }
-                    current_ns.push(space.clone());
-                }
-
-                output.push_str(&block.raw_text);
-                output.push_str("\n\n");
             }
+
+            while current_ns.len() > common_len {
+                current_ns.pop();
+                output.push_str("}\n");
+            }
+
+            for space in target_ns.iter().skip(common_len) {
+                if space.is_empty() {
+                    output.push_str("namespace {\n");
+                } else {
+                    output.push_str(&format!("namespace {} {{\n", space));
+                }
+                current_ns.push(space.clone());
+            }
+
+            output.push_str(&block_text);
+            output.push_str("\n\n");
         }
 
         while current_ns.pop().is_some() {
             output.push_str("}\n");
         }
 
-        output.push_str(&main_lines.join("\n"));
-        output.replace("\n\n\n\n", "\n\n").replace("\n\n\n", "\n\n")
+        let clean_entry = BundleHygiene::strip_block(&main_lines.join("\n"));
+        output.push_str(&clean_entry);
+        BundleHygiene::collapse_blanks(&output)
     }
 }
 
@@ -419,17 +563,34 @@ impl BundleStrategy for TreeSitterShaker {
         parser
             .set_language(&tree_sitter_cpp::LANGUAGE.into())
             .context("Failed to load tree-sitter C++ grammar")?;
-        let entry_bytes = fs::read(entry)?;
+        let entry_path = entry.canonicalize().unwrap_or_else(|_| entry.to_path_buf());
+        let raw_bytes = fs::read(&entry_path)?;
+        let entry_bytes = if self.options.strip_local {
+            let raw_text = String::from_utf8_lossy(&raw_bytes);
+            LocalStripper::strip_local(&raw_text).into_bytes()
+        } else {
+            raw_bytes
+        };
 
         let entry_clean = strip_comments(&String::from_utf8_lossy(&entry_bytes));
+        let body_lines = self.parse_includes(&entry_clean, &entry_path, resolver, &mut parser)?;
 
-        let body_lines = self.parse_includes(&entry_clean, entry, resolver, &mut parser)?;
+        let main_tree = parser
+            .parse(&entry_bytes, None)
+            .context("Failed to parse main entry file")?;
+        let entry_refs = BundleUtilities::referenced_symbols(main_tree.root_node(), &entry_bytes);
+        let initial_alive = self.find_alive(&entry_refs);
 
-        let alive_symbols = self.find_alive(&entry_bytes, &mut parser)?;
+        let (alive_symbols, kept_operators) = self.tree_shake(initial_alive);
+        let kept_macros = self.shake_macros(&entry_refs, &alive_symbols, &kept_operators);
 
-        let (alive_symbols, kept_operators) = self.tree_shake(alive_symbols);
-
-        let output = self.reassemble(&body_lines, &alive_symbols, &kept_operators);
+        let output = self.reassemble(
+            &body_lines,
+            &entry_path,
+            &alive_symbols,
+            &kept_operators,
+            &kept_macros,
+        );
         Ok(output)
     }
 }

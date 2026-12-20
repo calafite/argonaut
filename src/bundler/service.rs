@@ -1,9 +1,8 @@
 // author: Walter Linhares
 // created: 2026-12-19
-// modified: 2026-12-19
+// modified: 2026-12-20
 //! executes bundling, optional transformations, and verification.
 
-use super::local_strip::LocalStripper;
 use super::minify;
 use super::options::{BundleOptions, BundleStrategyKind};
 use super::resolver::Resolver;
@@ -35,14 +34,12 @@ impl Bundler {
         let directories = PathUtilities::include_dirs(&options.include_dirs, config, file);
         Ui::section("Bundler");
         Ui::meta("source", file.display());
-
-        let bundler = Self::new(directories);
-
-        let mut bundled = bundler.bundle_with(file, options.strategy)?;
         if options.strip_local {
             Ui::meta("strip-local", "enabled");
-            bundled = LocalStripper::strip_local(&bundled);
         }
+
+        let bundler = Self::new(directories);
+        let mut bundled = bundler.bundle_configured(file, &options, config)?;
 
         if options.minify {
             Ui::meta("minify", "enabled");
@@ -99,6 +96,20 @@ impl Bundler {
 
     /// bundles an entry using the explicitly selected strategy.
     pub fn bundle_with(&self, entry_point: &Path, strategy: BundleStrategyKind) -> Result<String> {
+        let options = BundleOptions {
+            strategy,
+            ..BundleOptions::default()
+        };
+        self.bundle_configured(entry_point, &options, &Configuration::default())
+    }
+
+    /// bundles an entry using full bundle options and user configuration.
+    pub fn bundle_configured(
+        &self,
+        entry_point: &Path,
+        options: &BundleOptions,
+        _config: &Configuration,
+    ) -> Result<String> {
         if !entry_point.is_file() {
             anyhow::bail!(
                 "Invalid target: '{}' is a directory or does not exist.",
@@ -106,14 +117,31 @@ impl Bundler {
             );
         }
 
-        match strategy {
+        let shake_opts = options.shake_options();
+        match options.strategy {
             BundleStrategyKind::TreeSitter => {
-                let mut shaker = TreeSitterShaker::new();
+                let mut shaker = TreeSitterShaker::with_options(shake_opts);
                 shaker.bundle(entry_point, &self.resolver)
             }
             BundleStrategyKind::Topological => {
-                let mut inliner = TopologicalInliner::new();
+                let mut inliner = TopologicalInliner::with_strip(options.strip_local);
                 inliner.bundle(entry_point, &self.resolver)
+            }
+            BundleStrategyKind::Clang => {
+                if options.fallback {
+                    Ui::info("Clang strategy is not implemented yet; falling back to tree-sitter");
+                    let mut shaker = TreeSitterShaker::with_options(shake_opts);
+                    shaker.bundle(entry_point, &self.resolver)
+                } else {
+                    anyhow::bail!(
+                        "Clang strategy is not implemented yet; use --strategy tree-sitter or --strategy topological"
+                    );
+                }
+            }
+            BundleStrategyKind::Auto => {
+                Ui::info("Clang strategy is not implemented yet; using tree-sitter");
+                let mut shaker = TreeSitterShaker::with_options(shake_opts);
+                shaker.bundle(entry_point, &self.resolver)
             }
         }
     }
