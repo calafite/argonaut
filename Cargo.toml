@@ -1,3 +1,6 @@
+# author: Walter Linhares
+# created: 2026-06-05
+# modified: 2026-12-19
 [package]
 name = "argonaut"
 version = "0.5.0"

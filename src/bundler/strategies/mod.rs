@@ -1,15 +1,12 @@
-use crate::bundler::resolver::Resolver;
-use anyhow::Result;
-use std::path::Path;
+// author: Walter Linhares
+// created: 2026-06-23
+// modified: 2026-12-19
+//! strategy modules and their public compatibility export.
 
-/// Depth-first topological header inlining strategy without AST dead-code elimination.
+/// depth-first topological header inlining.
 pub mod topological;
-/// Tree-sitter AST-based header bundling and dead-code elimination strategy.
+/// tree-based reachability bundling.
 pub mod tree_sitter;
 
-/// Common interface implemented by C++ header bundling strategies.
-pub trait BundleStrategy {
-    /// Bundles `entry` and its transitive local headers resolved via `resolver` into a single
-    /// C++ translation unit.
-    fn bundle(&mut self, entry: &Path, resolver: &Resolver) -> Result<String>;
-}
+mod bundle_strategy;
+pub use bundle_strategy::BundleStrategy;

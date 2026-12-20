@@ -1,4 +1,8 @@
-//! Binary candidate discovery and Jaro-Winkler fuzzy target resolution.
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
+//! binary lookup and fuzzy ranking for compiler candidates.
 
 use super::Compiler;
 use crate::utils::paths::ProjectLayout;
@@ -7,28 +11,28 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Discovered compiled `.out` binary candidate with its stem and modification time.
+/// discovered compiled `.out` binary candidate with its stem and modification time.
 struct MatchEntry {
-    /// Binary file modification timestamp used for newest-target auto-selection.
+    /// binary file modification timestamp used for newest-target auto-selection.
     mtime: SystemTime,
-    /// Full path to the `.argo/<stem>.out` binary.
+    /// full path to the `.argo/<stem>.out` binary.
     path: PathBuf,
-    /// Filename stem of the compiled binary.
+    /// filename stem of the compiled binary.
     stem: String,
 }
 
-/// Discovers local compiled binaries and ranks fuzzy stem matches using Jaro-Winkler distance.
+/// discovers local compiled binaries and ranks fuzzy stem matches using jaro-winkler distance.
 struct FuzzyMatch;
 
 impl FuzzyMatch {
-    /// Minimum Jaro-Winkler similarity score required for a candidate to be considered.
+    /// minimum jaro-winkler similarity score required for a candidate to be considered.
     const JARO_THRESHOLD: f64 = 0.65;
-    /// Minimum top-candidate similarity required to accept a fuzzy match automatically.
+    /// minimum top-candidate similarity required to accept a fuzzy match automatically.
     const UPPER_THRESHOLD: f64 = 0.72;
-    /// Minimum score gap required between the top two candidates to avoid ambiguity errors.
+    /// minimum score gap required between the top two candidates to avoid ambiguity errors.
     const DISAMBIGUATION_GAP: f64 = 0.05;
 
-    /// Scans `.argo` cache directories in the current directory and immediate subdirectories for `.out` binaries.
+    /// scans `.argo` cache directories in the current directory and immediate subdirectories for `.out` binaries.
     fn find_binaries() -> Result<Vec<MatchEntry>> {
         let current_dir = std::env::current_dir()?;
         let mut entries = Vec::new();
@@ -45,7 +49,7 @@ impl FuzzyMatch {
         Ok(entries)
     }
 
-    /// Collects `.out` binary candidates from `dir/.argo` into `entries`.
+    /// collects `.out` binary candidates from `dir/.argo` into `entries`.
     fn scan_dir(dir: &Path, entries: &mut Vec<MatchEntry>) -> Result<()> {
         let layout = ProjectLayout::new(dir);
         let argo_dir = layout.cache_dir();
@@ -85,7 +89,7 @@ impl FuzzyMatch {
         Ok(())
     }
 
-    /// Selects the closest candidate to `query_stem`, failing on missing or ambiguous runner-up matches.
+    /// selects the closest candidate to `query_stem`, failing on missing or ambiguous runner-up matches.
     fn match_target(query_stem: &str, candidates: Vec<MatchEntry>) -> Result<(PathBuf, String)> {
         let mut scored = Vec::new();
         let query_lower = query_stem.to_lowercase();
@@ -133,7 +137,7 @@ impl FuzzyMatch {
 }
 
 impl Compiler {
-    /// Resolves a target query (exact path, stem, fuzzy match, or newest binary) to a binary path and display label.
+    /// resolves a target query (exact path, stem, fuzzy match, or newest binary) to a binary path and display label.
     pub fn resolve_target(query: Option<&str>) -> Result<(PathBuf, String)> {
         let entries = FuzzyMatch::find_binaries()?;
         if entries.is_empty() {
@@ -171,7 +175,7 @@ impl Compiler {
         FuzzyMatch::match_target(clean_stem, entries)
     }
 
-    /// Matches `query_stem` against explicit `(path, stem)` candidates using Jaro-Winkler similarity.
+    /// matches `query_stem` against explicit `(path, stem)` candidates using jaro-winkler similarity.
     pub fn match_candidates(
         query_stem: &str,
         candidates: Vec<(PathBuf, String)>,
@@ -189,7 +193,7 @@ impl Compiler {
 mod tests {
     use super::*;
 
-    /// Verifies fuzzy matching triggers runner-up ambiguity errors with 2+ close candidates and succeeds for clear winners.
+    /// verifies fuzzy matching triggers runner-up ambiguity errors with 2+ close candidates and succeeds for clear winners.
     #[test]
     fn fuzzy_disambiguation() {
         let ambiguous = Compiler::match_candidates(

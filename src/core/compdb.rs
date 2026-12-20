@@ -1,3 +1,7 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
 use crate::config::settings::Configuration;
 use crate::core::compiler::Compiler;
 use crate::utils::paths::PathUtilities;
@@ -6,22 +10,22 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Directory names excluded while recursively scanning for C++ translation units.
+/// directory names excluded while recursively scanning for C++ translation units.
 const SKIPPED_DIRS: [&str; 3] = [".git", ".argo", "target"];
 
-/// Environment variables consulted for shared C++ include directories.
+/// environment variables consulted for shared C++ include directories.
 const INCLUDE_ENVS: [&str; 3] = ["CPATH", "CPLUS_INCLUDE_PATH", "INCLUDE"];
 
-/// Pre-expanded and canonicalized shared include paths reused across all entries.
+/// pre-expanded and canonicalized shared include paths reused across all entries.
 struct BaseIncludes {
-    /// Include directories derived from configuration and compiler environment variables.
+    /// include directories derived from configuration and compiler environment variables.
     global: Vec<PathBuf>,
-    /// Include directories derived from the current working directory.
+    /// include directories derived from the current working directory.
     cwd: Vec<PathBuf>,
 }
 
 impl BaseIncludes {
-    /// Expands, canonicalizes, and deduplicates shared global and working include directories once.
+    /// expands, canonicalizes, and deduplicates shared global and working include directories once.
     fn resolve(config: &Configuration) -> Self {
         let mut raw_global: Vec<PathBuf> = config
             .build
@@ -49,7 +53,7 @@ impl BaseIncludes {
         }
     }
 
-    /// Appends expanded include paths from environment variable `var` into `dirs`.
+    /// appends expanded include paths from environment variable `var` into `dirs`.
     fn push_env(dirs: &mut Vec<PathBuf>, var: &str) {
         let value = match std::env::var(var) {
             Ok(value) => value,
@@ -60,7 +64,7 @@ impl BaseIncludes {
         }
     }
 
-    /// Canonicalizes and deduplicates `dirs` while preserving discovery order.
+    /// canonicalizes and deduplicates `dirs` while preserving discovery order.
     fn dedup_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
         let mut resolved = Vec::with_capacity(dirs.len());
         for dir in dirs {
@@ -72,7 +76,7 @@ impl BaseIncludes {
         resolved
     }
 
-    /// Combines shared global includes, `file` parent includes, and working directory includes.
+    /// combines shared global includes, `file` parent includes, and working directory includes.
     fn for_file(&self, file: &Path) -> Vec<PathBuf> {
         let mut dirs = self.global.clone();
 
@@ -92,7 +96,7 @@ impl BaseIncludes {
         dirs
     }
 
-    /// Appends `dir` to `dirs` only when not already present.
+    /// appends `dir` to `dirs` only when not already present.
     fn push_unique(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
         if !dirs.contains(&dir) {
             dirs.push(dir);
@@ -100,22 +104,22 @@ impl BaseIncludes {
     }
 }
 
-/// Single entry in a Clang JSON compilation database (`compile_commands.json`).
+/// single entry in a Clang JSON compilation database (`compile_commands.json`).
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct CompileCommandEntry {
-    /// Working directory from which the compiler invocation is issued.
+    /// working directory from which the compiler invocation is issued.
     pub directory: String,
-    /// Path to the C++ source translation unit.
+    /// path to the C++ source translation unit.
     pub file: String,
-    /// Full compiler argument list used to parse and analyze `file`.
+    /// full compiler argument list used to parse and analyze `file`.
     pub arguments: Vec<String>,
 }
 
-/// Service for generating Clang `compile_commands.json` databases for Argonaut workspaces.
+/// service for generating Clang `compile_commands.json` databases for argonaut workspaces.
 pub struct CompDb;
 
 impl CompDb {
-    /// Recursively discovers `.cpp` files under `root`, writes `compile_commands.json`, and returns all entries.
+    /// recursively discovers `.cpp` files under `root`, writes `compile_commands.json`, and returns all entries.
     pub fn generate(
         root: &Path,
         out_path: Option<&Path>,
@@ -148,7 +152,7 @@ impl CompDb {
         Ok(entries)
     }
 
-    /// Generates `compile_commands.json` for `dir` (defaulting to `.`) and prints a UI summary.
+    /// generates `compile_commands.json` for `dir` (defaulting to `.`) and prints a ui summary.
     pub fn execute_compdb(
         dir: Option<&Path>,
         out: Option<&Path>,
@@ -178,7 +182,7 @@ impl CompDb {
         Ok(())
     }
 
-    /// Splits `compiler_cmd` into non-empty argument tokens, failing if none are present.
+    /// splits `compiler_cmd` into non-empty argument tokens, failing if none are present.
     fn compiler_tokens(compiler_cmd: &str) -> Result<Vec<String>> {
         let tokens: Vec<String> = compiler_cmd
             .split_whitespace()
@@ -190,7 +194,7 @@ impl CompDb {
         Ok(tokens)
     }
 
-    /// Recursively appends all `.cpp` files under `dir` into `out`, skipping ignored directories.
+    /// recursively appends all `.cpp` files under `dir` into `out`, skipping ignored directories.
     fn collect_cpp(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         let read_err = || format!("Failed to read directory {}", dir.display());
         let entries = fs::read_dir(dir).with_context(read_err)?;
@@ -218,14 +222,14 @@ impl CompDb {
         Ok(())
     }
 
-    /// Returns `true` when `path` has a case-insensitive `.cpp` extension.
+    /// returns `true` when `path` has a case-insensitive `.cpp` extension.
     fn is_cpp(path: &Path) -> bool {
         path.extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("cpp"))
     }
 
-    /// Constructs a [`CompileCommandEntry`] for `file` using `config` and pre-resolved shared include directories.
+    /// constructs a [`CompileCommandEntry`] for `file` using `config` and pre-resolved shared include directories.
     fn build_entry(
         directory: &str,
         file: &Path,
@@ -259,7 +263,7 @@ impl CompDb {
         }
     }
 
-    /// Resolves the output file path from `out_path` or `<root>/compile_commands.json`.
+    /// resolves the output file path from `out_path` or `<root>/compile_commands.json`.
     fn output_path(root: &Path, out_path: Option<&Path>) -> PathBuf {
         match out_path {
             Some(path) => path.to_path_buf(),
@@ -267,7 +271,7 @@ impl CompDb {
         }
     }
 
-    /// Serializes `entries` as pretty-printed JSON and writes them to `destination`.
+    /// serializes `entries` as pretty-printed JSON and writes them to `destination`.
     fn write_db(destination: &Path, entries: &[CompileCommandEntry]) -> Result<()> {
         match destination.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => {

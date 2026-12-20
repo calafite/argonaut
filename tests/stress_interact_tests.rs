@@ -1,3 +1,7 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
 mod common;
 
 use argonaut::config::settings::Configuration;
@@ -9,15 +13,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Returns the `.argo/tests/<stem>` directory path for a source file in a workspace.
-fn tests_dir_for_source(source: &Path) -> PathBuf {
+/// returns the `.argo/tests/<stem>` directory path for a source file in a workspace.
+fn tests_dir(source: &Path) -> PathBuf {
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
     ProjectLayout::from_source(source).tests_dir(&stem)
 }
 
-/// Verifies `StressTester::run_stress` passes all 8 trials when solution matches brute output.
+/// verifies `StressTester::run_stress` passes all 8 trials when solution matches brute output.
 #[test]
-fn stress_passes_when_solution_matches_brute() {
+fn stress_pass() {
     let workspace = TempWorkspace::new("argo_stress_pass");
     let sol = workspace.write_source(
         "sol.cpp",
@@ -75,9 +79,9 @@ fn stress_passes_when_solution_matches_brute() {
     assert_eq!(outcome, StressOutcome::Passed { cases: 8 });
 }
 
-/// Verifies `StressTester::run_stress` catches a bug on seed 3 and saves `in_1.txt` / `out_1.txt`.
+/// verifies `StressTester::run_stress` catches a bug on seed 3 and saves `in_1.txt` / `out_1.txt`.
 #[test]
-fn stress_detects_bug_and_saves_counterexample() {
+fn stress_bug() {
     let workspace = TempWorkspace::new("argo_stress_fail");
     let sol = workspace.write_source(
         "buggy_sol.cpp",
@@ -120,7 +124,7 @@ fn stress_detects_bug_and_saves_counterexample() {
         ),
     );
 
-    let tests_dir = tests_dir_for_source(&sol);
+    let tests_dir = tests_dir(&sol);
     let config = StressConfig {
         solution: sol,
         brute,
@@ -146,14 +150,14 @@ fn stress_detects_bug_and_saves_counterexample() {
             input,
             expected,
             actual,
-            saved_case_id,
+            saved_case_id: saved_id,
         } => {
             assert_eq!(seed, 3);
             assert_eq!(verdict, "WA");
             assert_eq!(input.trim(), "3");
             assert_eq!(expected.trim(), "3");
             assert_eq!(actual.trim(), "4");
-            assert_eq!(saved_case_id, Some(1));
+            assert_eq!(saved_id, Some(1));
         }
         StressOutcome::Passed { .. } => panic!("expected stress test to fail on seed 3"),
     }
@@ -165,9 +169,9 @@ fn stress_detects_bug_and_saves_counterexample() {
     assert_eq!(saved_out.trim(), "3");
 }
 
-/// Verifies `Interactor::run_interact` classifies `Accepted`, `WrongAnswer`, and `TimeLimitExceeded`.
+/// verifies `Interactor::run_interact` classifies `Accepted`, `WrongAnswer`, and `TimeLimitExceeded`.
 #[test]
-fn interact_covers_ac_wa_and_tle() {
+fn interact_outcomes() {
     let workspace = TempWorkspace::new("argo_interact");
     let app_config = Configuration::default();
 

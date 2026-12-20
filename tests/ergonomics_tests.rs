@@ -1,3 +1,7 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+/// shared integration fixtures for workspace and cleanup flows.
 mod common;
 
 use argonaut::config::settings::{BuildConfig, ConfigManager, Configuration, ScaffoldConfig};
@@ -7,36 +11,39 @@ use common::TempWorkspace;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Populates a sample `.argo` cache directory under `base` with regenerable build files,
+/// populates a sample `.argo` cache directory under `base` with regenerable build files,
 /// `.gitignore`, saved sample tests, and saved profile baselines.
-fn seed_sample_cache(base: &Path) -> PathBuf {
-    let argo = base.join(".argo");
-    let tests_dir = argo.join("tests").join("a");
-    let profiles_dir = argo.join("profiles").join("a");
+fn seed_cache(base: &Path) -> PathBuf {
+    let cache_dir = base.join(".argo");
+    let tests_dir = cache_dir.join("tests").join("a");
+    let profiles_dir = cache_dir.join("profiles").join("a");
     fs::create_dir_all(&tests_dir).expect("failed to create tests dir");
     fs::create_dir_all(&profiles_dir).expect("failed to create profiles dir");
 
-    fs::write(argo.join(".gitignore"), "*\n").expect("failed to write .gitignore");
-    fs::write(argo.join("a.out"), vec![0x7f, b'E', b'L', b'F', 1, 2, 3, 4])
-        .expect("failed to write a.out");
-    fs::write(argo.join("a.meta.json"), "{\"compiler\":\"g++\"}")
+    fs::write(cache_dir.join(".gitignore"), "*\n").expect("failed to write .gitignore");
+    fs::write(
+        cache_dir.join("a.out"),
+        vec![0x7f, b'E', b'L', b'F', 1, 2, 3, 4],
+    )
+    .expect("failed to write a.out");
+    fs::write(cache_dir.join("a.meta.json"), "{\"compiler\":\"g++\"}")
         .expect("failed to write a.meta.json");
-    fs::write(argo.join("a.errors"), "warning: unused variable\n")
+    fs::write(cache_dir.join("a.errors"), "warning: unused variable\n")
         .expect("failed to write a.errors");
-    fs::write(argo.join("a.s"), "\t.text\n\tret\n").expect("failed to write a.s");
-    fs::write(argo.join("tracer.py"), "import gdb\n").expect("failed to write tracer.py");
-    fs::write(argo.join("profiler.py"), "import os\n").expect("failed to write profiler.py");
+    fs::write(cache_dir.join("a.s"), "\t.text\n\tret\n").expect("failed to write a.s");
+    fs::write(cache_dir.join("tracer.py"), "import gdb\n").expect("failed to write tracer.py");
+    fs::write(cache_dir.join("profiler.py"), "import os\n").expect("failed to write profiler.py");
     fs::write(tests_dir.join("in_1.txt"), "1 2\n").expect("failed to write test input");
     fs::write(profiles_dir.join("base.json"), "{\"ipc\":1.5}\n")
         .expect("failed to write profile baseline");
 
-    argo
+    cache_dir
 }
 
-/// Verifies `Doctor::collect_report` includes core toolchain checks and `Doctor::check_tool`
+/// verifies `Doctor::collect_report` includes core toolchain checks and `Doctor::check_tool`
 /// returns `ToolStatus::Missing` for nonexistent commands.
 #[test]
-fn doctor_reports_toolchain_and_missing_tool() {
+fn doctor_report() {
     let report = Doctor::collect_report();
     let names: Vec<&str> = report.iter().map(|entry| entry.name.as_str()).collect();
 
@@ -47,13 +54,13 @@ fn doctor_reports_toolchain_and_missing_tool() {
     assert!(names.contains(&"wl-copy"));
     assert!(names.contains(&"xclip"));
 
-    let gpp = report
+    let compiler_check = report
         .iter()
         .find(|entry| entry.name == "g++")
         .expect("g++ entry must be present");
-    assert!(gpp.required);
+    assert!(compiler_check.required);
     assert!(
-        matches!(gpp.status, ToolStatus::Available { .. }),
+        matches!(compiler_check.status, ToolStatus::Available { .. }),
         "expected g++ to be available in test environment"
     );
 
@@ -72,12 +79,12 @@ fn doctor_reports_toolchain_and_missing_tool() {
     );
 }
 
-/// Verifies default `Cleaner::clean_dir` removes regenerable build artifacts while preserving
+/// verifies default `Cleaner::clean_dir` removes regenerable build artifacts while preserving
 /// saved test suites, profile baselines, and `.argo/.gitignore`.
 #[test]
-fn cleaner_default_mode_removes_build_artifacts_and_preserves_tests_and_profiles() {
+fn build_cleanup() {
     let workspace = TempWorkspace::new("argo_clean_default");
-    let argo = seed_sample_cache(&workspace.path);
+    let cache_dir = seed_cache(&workspace.path);
 
     let summary = Cleaner::clean_dir(&workspace.path, CleanOptions::default())
         .expect("default clean should succeed");
@@ -87,23 +94,29 @@ fn cleaner_default_mode_removes_build_artifacts_and_preserves_tests_and_profiles
     assert_eq!(summary.dirs_removed, 0);
     assert!(summary.bytes_freed > 0);
 
-    assert!(!argo.join("a.out").exists());
-    assert!(!argo.join("a.meta.json").exists());
-    assert!(!argo.join("a.errors").exists());
-    assert!(!argo.join("a.s").exists());
-    assert!(!argo.join("tracer.py").exists());
-    assert!(!argo.join("profiler.py").exists());
+    assert!(!cache_dir.join("a.out").exists());
+    assert!(!cache_dir.join("a.meta.json").exists());
+    assert!(!cache_dir.join("a.errors").exists());
+    assert!(!cache_dir.join("a.s").exists());
+    assert!(!cache_dir.join("tracer.py").exists());
+    assert!(!cache_dir.join("profiler.py").exists());
 
-    assert!(argo.join(".gitignore").exists());
-    assert!(argo.join("tests").join("a").join("in_1.txt").exists());
-    assert!(argo.join("profiles").join("a").join("base.json").exists());
+    assert!(cache_dir.join(".gitignore").exists());
+    assert!(cache_dir.join("tests").join("a").join("in_1.txt").exists());
+    assert!(
+        cache_dir
+            .join("profiles")
+            .join("a")
+            .join("base.json")
+            .exists()
+    );
 }
 
-/// Verifies `--dry-run` reports non-zero removable counts and bytes without deleting files.
+/// verifies `--dry-run` reports non-zero removable counts and bytes without deleting files.
 #[test]
-fn cleaner_dry_run_preserves_all_files_while_reporting_counts() {
+fn dry_run() {
     let workspace = TempWorkspace::new("argo_clean_dry_run");
-    let argo = seed_sample_cache(&workspace.path);
+    let cache_dir = seed_cache(&workspace.path);
 
     let summary = Cleaner::clean_dir(
         &workspace.path,
@@ -119,21 +132,27 @@ fn cleaner_dry_run_preserves_all_files_while_reporting_counts() {
     assert_eq!(summary.files_removed, 6);
     assert!(summary.bytes_freed > 0);
 
-    assert!(argo.join("a.out").exists());
-    assert!(argo.join("a.meta.json").exists());
-    assert!(argo.join("a.errors").exists());
-    assert!(argo.join("a.s").exists());
-    assert!(argo.join("tracer.py").exists());
-    assert!(argo.join("profiler.py").exists());
-    assert!(argo.join("tests").join("a").join("in_1.txt").exists());
-    assert!(argo.join("profiles").join("a").join("base.json").exists());
+    assert!(cache_dir.join("a.out").exists());
+    assert!(cache_dir.join("a.meta.json").exists());
+    assert!(cache_dir.join("a.errors").exists());
+    assert!(cache_dir.join("a.s").exists());
+    assert!(cache_dir.join("tracer.py").exists());
+    assert!(cache_dir.join("profiler.py").exists());
+    assert!(cache_dir.join("tests").join("a").join("in_1.txt").exists());
+    assert!(
+        cache_dir
+            .join("profiles")
+            .join("a")
+            .join("base.json")
+            .exists()
+    );
 }
 
-/// Verifies `--all` deletes the entire `.argo` directory including tests and profiles.
+/// verifies `--all` deletes the entire `.argo` directory including tests and profiles.
 #[test]
-fn cleaner_all_mode_removes_entire_cache_directory() {
+fn all_cleanup() {
     let workspace = TempWorkspace::new("argo_clean_all");
-    let argo = seed_sample_cache(&workspace.path);
+    let cache_dir = seed_cache(&workspace.path);
 
     let summary = Cleaner::clean_dir(
         &workspace.path,
@@ -149,24 +168,24 @@ fn cleaner_all_mode_removes_entire_cache_directory() {
     assert!(summary.files_removed >= 9);
     assert!(summary.dirs_removed >= 5);
     assert!(summary.bytes_freed > 0);
-    assert!(!argo.exists());
+    assert!(!cache_dir.exists());
 }
 
-/// Verifies default cleanup stops at immediate children whereas `--recursive` cleans nested
+/// verifies default cleanup stops at immediate children whereas `--recursive` cleans nested
 /// `contest/prob/.argo/` caches while skipping `.git` and `target`.
 #[test]
-fn cleaner_recursive_mode_cleans_nested_caches_while_default_skips_deep_trees() {
+fn recursive_cleanup() {
     let workspace = TempWorkspace::new("argo_clean_recursive");
-    let immediate_argo = seed_sample_cache(&workspace.path.join("prob_a"));
-    let nested_argo = seed_sample_cache(&workspace.path.join("contest").join("prob_b"));
-    let git_argo = seed_sample_cache(&workspace.path.join(".git").join("hidden"));
-    let target_argo = seed_sample_cache(&workspace.path.join("target").join("debug_cache"));
+    let immediate_cache = seed_cache(&workspace.path.join("prob_a"));
+    let nested_cache = seed_cache(&workspace.path.join("contest").join("prob_b"));
+    let git_cache = seed_cache(&workspace.path.join(".git").join("hidden"));
+    let target_cache = seed_cache(&workspace.path.join("target").join("debug_cache"));
 
     let default_summary = Cleaner::clean_dir(&workspace.path, CleanOptions::default())
         .expect("default clean should succeed");
     assert_eq!(default_summary.caches_visited, 1);
-    assert!(!immediate_argo.join("a.out").exists());
-    assert!(nested_argo.join("a.out").exists());
+    assert!(!immediate_cache.join("a.out").exists());
+    assert!(nested_cache.join("a.out").exists());
 
     let recursive_summary = Cleaner::clean_dir(
         &workspace.path,
@@ -178,22 +197,22 @@ fn cleaner_recursive_mode_cleans_nested_caches_while_default_skips_deep_trees() 
     )
     .expect("recursive clean should succeed");
     assert_eq!(recursive_summary.caches_visited, 2);
-    assert!(!nested_argo.join("a.out").exists());
+    assert!(!nested_cache.join("a.out").exists());
     assert!(
-        nested_argo
+        nested_cache
             .join("tests")
             .join("a")
             .join("in_1.txt")
             .exists()
     );
-    assert!(git_argo.join("a.out").exists());
-    assert!(target_argo.join("a.out").exists());
+    assert!(git_cache.join("a.out").exists());
+    assert!(target_cache.join("a.out").exists());
 }
 
-/// Verifies `Configuration` serializes to TOML and deserializes back identically, and
-/// `ConfigManager::init_at` enforces overwrite protection unless `force` is `true`.
+/// verifies `Configuration` serializes to TOML and deserializes back identically, and
+/// configuration initialization enforces overwrite protection unless forced.
 #[test]
-fn config_round_trip_and_init_overwrite_guard() {
+fn config_setup() {
     let original = Configuration {
         scaffold: ScaffoldConfig {
             template_path: Some("~/templates/cp.cpp".to_string()),
@@ -223,9 +242,9 @@ fn config_round_trip_and_init_overwrite_guard() {
     fs::write(&config_path, "[build]\ncompiler = \"clang++\"\nstd = 23\n")
         .expect("failed to write custom config");
 
-    let guard_err = ConfigManager::init_at(&config_path, false)
+    let guard_error = ConfigManager::init_at(&config_path, false)
         .expect_err("init without --force must fail when Config.toml exists");
-    assert!(guard_err.to_string().contains("--force"));
+    assert!(guard_error.to_string().contains("--force"));
 
     let preserved = fs::read_to_string(&config_path).expect("failed to read preserved config");
     assert!(preserved.contains("clang++"));
@@ -235,7 +254,7 @@ fn config_round_trip_and_init_overwrite_guard() {
     assert!(overwritten);
 
     let reset_text = fs::read_to_string(&config_path).expect("failed to read overwritten config");
-    let reset_cfg: Configuration =
+    let reset_config: Configuration =
         toml::from_str(&reset_text).expect("overwritten config must parse cleanly");
-    assert_eq!(reset_cfg, Configuration::default());
+    assert_eq!(reset_config, Configuration::default());
 }

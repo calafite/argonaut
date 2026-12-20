@@ -1,3 +1,6 @@
+# author: Walter Linhares
+# created: 2026-12-06
+# modified: 2026-12-19
 name: CI
 
 on:
@@ -10,33 +13,63 @@ permissions:
   contents: read
 
 jobs:
-  lint:
+  standards:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libseccomp-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libseccomp-dev pkg-config python3 g++ clang-format
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check formatting
+      - uses: astral-sh/ruff-action@v3
+        with:
+          version: 0.16.4
+          args: --version
+      - name: Check changed source headers
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            BASE_SHA="$(git rev-parse HEAD^)"
+          fi
+          paths="$RUNNER_TEMP/argonaut-changed-paths"
+          git diff --name-only --diff-filter=ACMRT -z "$BASE_SHA"...HEAD > "$paths"
+          mapfile -d '' changed_files < "$paths"
+          if [ "${#changed_files[@]}" -gt 0 ]; then
+            python3 scripts/check_standards.py --paths "${changed_files[@]/#/.\/}"
+          else
+            echo "standards check: no changed files"
+          fi
+      - name: Check Rust formatting
         run: cargo fmt --all -- --check
-      - name: Run Clippy
+      - name: Run strict Clippy
         run: cargo clippy --all-targets -- -D warnings
-
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libseccomp-dev pkg-config g++ clang-format python3
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Check private Rust documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --document-private-items
+      - name: Check all Python sources
+        shell: bash
+        run: |
+          paths="$RUNNER_TEMP/argonaut-python-paths"
+          git ls-files -z -- '*.py' > "$paths"
+          mapfile -d '' python_files < "$paths"
+          if [ "${#python_files[@]}" -gt 0 ]; then
+            python3 -m py_compile "${python_files[@]/#/.\/}"
+            ruff check --select E4,E7,E9,F,I,UP,B,BLE,S603,S607,S110,SIM105,SIM115,PLW1510 --target-version py313 "${python_files[@]/#/.\/}"
+            ruff format --check "${python_files[@]/#/.\/}"
+          fi
       - name: Run Rust tests
-        run: cargo test --verbose
-      - name: Check Python syntax
-        run: python3 -m py_compile src/core/profiler.py src/core/tracer.py
+        run: cargo test --locked
+      - name: Run tooling tests
+        run: python3 -m unittest discover -s tests/tooling -p 'test_*.py' -v
+      - name: Run embedded Python tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
 
   build-release:
     runs-on: ubuntu-latest

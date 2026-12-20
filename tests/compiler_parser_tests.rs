@@ -1,3 +1,7 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+/// shared integration fixtures for compiler and parser behavior.
 mod common;
 
 use argonaut::config::settings::Configuration;
@@ -15,8 +19,8 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-/// Allocates an available ephemeral TCP port on `127.0.0.1`.
-fn reserve_loopback_port() -> u16 {
+/// allocates an available ephemeral TCP port on `127.0.0.1`.
+fn loopback_port() -> u16 {
     let listener =
         TcpListener::bind("127.0.0.1:0").expect("failed to bind ephemeral loopback port");
     listener
@@ -25,11 +29,12 @@ fn reserve_loopback_port() -> u16 {
         .port()
 }
 
-/// Connects to `127.0.0.1:<port>`, retrying briefly while the background listener starts up.
-fn connect_with_retry(port: u16) -> TcpStream {
-    let addr = format!("127.0.0.1:{port}");
+/// connects to the local listener, retrying startup refusal briefly and preserving terminal errors.
+fn retry_connect(port: u16) -> TcpStream {
+    let address = format!("127.0.0.1:{port}");
+    let mut last_error = None;
     for _ in 0..100 {
-        match TcpStream::connect(&addr) {
+        match TcpStream::connect(&address) {
             Ok(stream) => {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(10)))
@@ -39,40 +44,51 @@ fn connect_with_retry(port: u16) -> TcpStream {
                     .expect("failed to set write timeout");
                 return stream;
             }
-            Err(_) => thread::sleep(Duration::from_millis(20)),
+            Err(error) if startup_retry(error.kind()) => last_error = Some(error),
+            Err(error) => panic!("failed to connect to {address}: {error}"),
         }
+        thread::sleep(Duration::from_millis(20));
     }
-    panic!("timed out waiting for ProblemListener on {addr}");
+    let last_error =
+        last_error.expect("at least one connection attempt should fail before success");
+    panic!("timed out waiting for the listener on {address}: {last_error}");
 }
 
-/// Reads the full HTTP response from `stream` and returns its HTTP status code and response text.
-fn read_http_response(stream: &mut TcpStream) -> (u16, String) {
+/// identifies connection errors that can occur before the listener starts.
+fn startup_retry(error_kind: std::io::ErrorKind) -> bool {
+    matches!(
+        error_kind,
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+/// reads the full HTTP response from the stream and returns its status code and response text.
+fn http_response(stream: &mut TcpStream) -> (u16, String) {
     let mut response = String::new();
     stream
         .read_to_string(&mut response)
         .expect("failed to read HTTP response");
     let status_line = response.lines().next().unwrap_or_default();
-    let code = status_line
+    let status_code = status_line
         .split_whitespace()
         .nth(1)
-        .and_then(|token| token.parse::<u16>().ok())
+        .and_then(|status_token| status_token.parse::<u16>().ok())
         .unwrap_or_else(|| panic!("invalid HTTP status line: {status_line:?}\n{response}"));
-    (code, response)
+    (status_code, response)
 }
 
-/// Sends a raw HTTP request string to `127.0.0.1:<port>` and returns `(status_code, response)`.
-fn send_raw_request(port: u16, raw_request: &str) -> (u16, String) {
-    let mut stream = connect_with_retry(port);
+/// sends a raw HTTP request to the local listener and returns its status code and response text.
+fn raw_request(port: u16, raw_request: &str) -> (u16, String) {
+    let mut stream = retry_connect(port);
     stream
         .write_all(raw_request.as_bytes())
         .expect("failed to write HTTP request");
-    read_http_response(&mut stream)
+    http_response(&mut stream)
 }
 
-/// Sends a chunked `POST` request exceeding `10 MiB` without a `Content-Length` header and
-/// returns `(status_code, response)`.
-fn send_oversized_chunked_post(port: u16) -> (u16, String) {
-    let mut stream = connect_with_retry(port);
+/// sends an oversized chunked POST request and reads the server response.
+fn oversized_post(port: u16) -> (u16, String) {
+    let mut stream = retry_connect(port);
     let headers = concat!(
         "POST / HTTP/1.1\r\n",
         "Host: 127.0.0.1\r\n",
@@ -84,22 +100,58 @@ fn send_oversized_chunked_post(port: u16) -> (u16, String) {
         .write_all(headers.as_bytes())
         .expect("failed to write chunked headers");
 
-    let one_mib_chunk = vec![b'x'; 1024 * 1024];
+    let megabyte_chunk = vec![b'x'; 1024 * 1024];
     for _ in 0..10 {
-        let _ = stream.write_all(b"100000\r\n");
-        let _ = stream.write_all(&one_mib_chunk);
-        let _ = stream.write_all(b"\r\n");
+        stream
+            .write_all(b"100000\r\n")
+            .expect("failed to write chunk size");
+        stream
+            .write_all(&megabyte_chunk)
+            .expect("failed to write chunk data");
+        stream
+            .write_all(b"\r\n")
+            .expect("failed to write chunk terminator");
     }
-    let _ = stream.write_all(b"1\r\nx\r\n0\r\n\r\n");
-    let _ = stream.flush();
+    stream
+        .write_all(b"1\r\n")
+        .expect("failed to write final chunk size");
+    let can_finish = request_write(&mut stream, b"x\r\n0\r\n\r\n")
+        .expect("chunk data write should succeed or report a peer disconnect");
+    if can_finish {
+        match stream.flush() {
+            Ok(()) => {}
+            Err(error) if client_disconnect(error.kind()) => {}
+            Err(error) => panic!("failed to flush chunked request: {error}"),
+        }
+    }
 
-    read_http_response(&mut stream)
+    http_response(&mut stream)
 }
 
-/// Verifies `Compiler::match_candidates` across exact matches, single high-score matches,
+/// writes a request fragment and reports expected peer disconnects without hiding other errors.
+fn request_write(stream: &mut TcpStream, content: &[u8]) -> std::io::Result<bool> {
+    match stream.write_all(content) {
+        Ok(()) => Ok(true),
+        Err(error) if client_disconnect(error.kind()) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// identifies socket errors that mean the server closed its side of the connection.
+fn client_disconnect(error_kind: std::io::ErrorKind) -> bool {
+    matches!(
+        error_kind,
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::NotConnected
+    )
+}
+
+/// verifies `Compiler::match_candidates` across exact matches, single high-score matches,
 /// multi-candidate clear winners, ambiguous runner-up failures, and below-threshold misses.
 #[test]
-fn fuzzy_match_candidates_covers_exact_clear_ambiguous_and_miss() {
+fn candidate_matching() {
     let exact = Compiler::match_candidates(
         "alpha",
         vec![
@@ -153,33 +205,33 @@ fn fuzzy_match_candidates_covers_exact_clear_ambiguous_and_miss() {
     assert!(miss.is_err());
 }
 
-/// Verifies `Compiler::rank_riscv` ranks RISC-V C++ targets in expected order and
+/// verifies `Compiler::rank_riscv` ranks RISC-V C++ targets in expected order and
 /// returns `None` for non-cross or non-C++ compiler names.
 #[test]
-fn rank_cross_compiler_orders_riscv_and_filters_others() {
-    let r64_linux = Compiler::rank_riscv("riscv64-linux-gnu-g++").unwrap();
-    let r64_elf = Compiler::rank_riscv("riscv64-unknown-elf-g++").unwrap();
-    let r32_linux = Compiler::rank_riscv("riscv32-linux-gnu-g++").unwrap();
-    let r32_elf = Compiler::rank_riscv("riscv32-unknown-elf-g++").unwrap();
+fn riscv_ranking() {
+    let riscv64_linux = Compiler::rank_riscv("riscv64-linux-gnu-g++").unwrap();
+    let riscv64_elf = Compiler::rank_riscv("riscv64-unknown-elf-g++").unwrap();
+    let riscv32_linux = Compiler::rank_riscv("riscv32-linux-gnu-g++").unwrap();
+    let riscv32_elf = Compiler::rank_riscv("riscv32-unknown-elf-g++").unwrap();
 
-    assert!(r64_linux > r64_elf);
-    assert!(r64_elf > r32_linux);
-    assert!(r32_linux > r32_elf);
+    assert!(riscv64_linux > riscv64_elf);
+    assert!(riscv64_elf > riscv32_linux);
+    assert!(riscv32_linux > riscv32_elf);
     assert_eq!(Compiler::rank_riscv("x86_64-linux-gnu-g++"), None);
     assert_eq!(Compiler::rank_riscv("riscv64-linux-gnu-gcc"), None);
     assert_eq!(Compiler::rank_riscv("g++"), None);
 }
 
-/// Verifies `BuildMetadata` JSON round-trip persistence and `Compiler::stale_source`
+/// verifies `BuildMetadata` JSON round-trip persistence and `Compiler::stale_source`
 /// timestamp comparison when the source file becomes newer than its compiled binary.
 #[test]
-fn build_metadata_round_trip_and_binary_staleness() {
+fn metadata_staleness() {
     let workspace = TempWorkspace::new("argo_int_meta");
     let source = workspace.path.join("sol.cpp");
     fs::write(&source, "int main() { return 0; }\n").unwrap();
 
     let include_dir = workspace.path.join("include");
-    let args = BuildArguments::new()
+    let arguments = BuildArguments::new()
         .file(&source)
         .includes(std::slice::from_ref(&include_dir))
         .cmd("g++")
@@ -187,23 +239,23 @@ fn build_metadata_round_trip_and_binary_staleness() {
         .debug(true)
         .mode("");
 
-    Compiler::write_meta(&args, true).expect("writing build metadata should succeed");
+    Compiler::write_meta(&arguments, true).expect("writing build metadata should succeed");
 
     let layout = ProjectLayout::from_source(&source);
     let binary = layout.binary("sol");
-    let meta: BuildMetadata =
+    let metadata: BuildMetadata =
         Compiler::read_meta(&binary).expect("reading build metadata should succeed");
-    assert_eq!(meta.source_path, source.canonicalize().unwrap());
-    assert_eq!(meta.compiler, "g++");
-    assert_eq!(meta.std_version, 20);
-    assert!(meta.debug);
-    assert!(meta.sanitizers);
-    assert_eq!(meta.include_dirs, vec![include_dir]);
+    assert_eq!(metadata.source_path, source.canonicalize().unwrap());
+    assert_eq!(metadata.compiler, "g++");
+    assert_eq!(metadata.std_version, 20);
+    assert!(metadata.debug);
+    assert!(metadata.sanitizers);
+    assert_eq!(metadata.include_dirs, vec![include_dir]);
 
-    let meta_json_path = layout.build_meta("sol");
-    let raw_json = fs::read_to_string(&meta_json_path).unwrap();
+    let metadata_path = layout.build_meta("sol");
+    let raw_json = fs::read_to_string(&metadata_path).unwrap();
     let decoded: BuildMetadata = serde_json::from_str(&raw_json).unwrap();
-    assert_eq!(decoded, meta);
+    assert_eq!(decoded, metadata);
 
     fs::write(&binary, b"stub binary").unwrap();
     let older = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -235,10 +287,10 @@ fn build_metadata_round_trip_and_binary_staleness() {
     );
 }
 
-/// Verifies `ProblemListener::sanitize_name` and `ProblemListener::short_name` across
+/// verifies `ProblemListener::sanitize_name` and `ProblemListener::short_name` across
 /// punctuation runs, empty/punctuation-only fallback, and supported competitive programming URLs.
 #[test]
-fn problem_listener_sanitizes_names_and_extracts_short_names() {
+fn listener_names() {
     assert_eq!(ProblemListener::sanitize_name("A --- B!! C", true), "a_b_c");
     assert_eq!(ProblemListener::sanitize_name("!!!---???", true), "problem");
     assert_eq!(
@@ -272,43 +324,45 @@ fn problem_listener_sanitizes_names_and_extracts_short_names() {
     );
 }
 
-/// Verifies `ProblemListener::start` end-to-end over TCP for unsupported methods (`405`),
+/// verifies `ProblemListener::start` end-to-end over TCP for unsupported methods (`405`),
 /// oversized `Content-Length` (`413`), oversized chunked bodies (`413`), invalid JSON (`400`),
 /// and valid Competitive Companion payloads (`200`) that scaffold source and sample test files.
 #[test]
-fn problem_listener_http_server_validates_requests_and_scaffolds_payloads() {
+fn listener_requests() {
     let workspace = TempWorkspace::new("argo_int_server");
-    let _cwd_guard = CwdGuard::enter(&workspace.path);
-    let port = reserve_loopback_port();
+    let _workspace_guard = CwdGuard::enter(&workspace.path);
+    let port = loopback_port();
     let config = Configuration::default();
 
-    thread::spawn(move || {
-        let _ = ProblemListener::start(port, false, &config);
+    let _listener_thread = thread::spawn(move || {
+        if let Err(error) = ProblemListener::start(port, false, &config) {
+            panic!("problem listener failed: {error:#}");
+        }
     });
 
-    let (get_status, _) = send_raw_request(
+    let (get_status, _) = raw_request(
         port,
         "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
     );
     assert_eq!(get_status, 405);
 
-    let (len_status, _) = send_raw_request(
+    let (length_status, _) = raw_request(
         port,
         "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10485761\r\nConnection: close\r\n\r\n",
     );
-    assert_eq!(len_status, 413);
+    assert_eq!(length_status, 413);
 
-    let (chunked_status, _) = send_oversized_chunked_post(port);
+    let (chunked_status, _) = oversized_post(port);
     assert_eq!(chunked_status, 413);
 
     let invalid_body = "{invalid json";
-    let invalid_req = format!(
+    let invalid_request = format!(
         "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         invalid_body.len(),
         invalid_body
     );
-    let (bad_status, _) = send_raw_request(port, &invalid_req);
-    assert_eq!(bad_status, 400);
+    let (invalid_status, _) = raw_request(port, &invalid_request);
+    assert_eq!(invalid_status, 400);
 
     let valid_payload = r#"{
         "name": "A. Two Sum!!",
@@ -318,33 +372,33 @@ fn problem_listener_http_server_validates_requests_and_scaffolds_payloads() {
         "memoryLimit": 256,
         "tests": [{"input": "2 3\n", "output": "5\n"}]
     }"#;
-    let valid_req = format!(
+    let valid_request = format!(
         "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         valid_payload.len(),
         valid_payload
     );
-    let (ok_status, _) = send_raw_request(port, &valid_req);
-    assert_eq!(ok_status, 200);
+    let (accepted_status, _) = raw_request(port, &valid_request);
+    assert_eq!(accepted_status, 200);
 
     let problem_dir = workspace.path.join("a_two_sum");
     let cpp_file = problem_dir.join("a_two_sum.cpp");
-    let in_file = problem_dir.join(".argo/tests/a_two_sum/in_1.txt");
-    let out_file = problem_dir.join(".argo/tests/a_two_sum/out_1.txt");
+    let input_file = problem_dir.join(".argo/tests/a_two_sum/in_1.txt");
+    let output_file = problem_dir.join(".argo/tests/a_two_sum/out_1.txt");
 
     assert!(cpp_file.is_file());
-    assert_eq!(fs::read_to_string(&in_file).unwrap(), "2 3\n");
-    assert_eq!(fs::read_to_string(&out_file).unwrap(), "5\n");
+    assert_eq!(fs::read_to_string(&input_file).unwrap(), "2 3\n");
+    assert_eq!(fs::read_to_string(&output_file).unwrap(), "5\n");
     let cpp_content = fs::read_to_string(&cpp_file).unwrap();
     assert!(cpp_content.contains("Time Limit: 1500 ms"));
     assert!(cpp_content.contains("Memory Limit: 256 MB"));
 }
 
-/// Verifies `Scaffold::validate_name`, `Scaffold::create` overwrite guards, and
+/// verifies `Scaffold::validate_name`, `Scaffold::create` overwrite guards, and
 /// `Scaffold::from_parsed` preserving existing `.cpp` solutions.
 #[test]
-fn scaffold_validates_names_respects_force_and_preserves_existing_parsed() {
+fn scaffold_safety() {
     let workspace = TempWorkspace::new("argo_int_scaffold");
-    let _cwd_guard = CwdGuard::enter(&workspace.path);
+    let _workspace_guard = CwdGuard::enter(&workspace.path);
     let config = Configuration::default();
 
     for invalid in ["", ".", "..", "a/b", "a\\b", "-flag"] {
@@ -394,12 +448,12 @@ fn scaffold_validates_names_respects_force_and_preserves_existing_parsed() {
     );
 }
 
-/// Verifies `Tester::save_tests` prunes stale `in_*.txt` and `out_*.txt` files when saving a
+/// verifies `Tester::save_tests` prunes stale `in_*.txt` and `out_*.txt` files when saving a
 /// smaller set of test cases.
 #[test]
-fn tester_save_tests_prunes_stale_test_cases() {
+fn case_pruning() {
     let workspace = TempWorkspace::new("argo_int_save_tests");
-    let _cwd_guard = CwdGuard::enter(&workspace.path);
+    let _workspace_guard = CwdGuard::enter(&workspace.path);
 
     let initial_cases = vec![
         TestCase {
@@ -443,4 +497,33 @@ fn tester_save_tests_prunes_stale_test_cases() {
     );
     assert!(!tests_dir.join("in_3.txt").exists());
     assert!(!tests_dir.join("out_3.txt").exists());
+}
+
+/// tests classification and retry decisions for listener socket errors.
+#[cfg(test)]
+mod socket_errors {
+    use super::{client_disconnect, startup_retry};
+    use std::io::ErrorKind;
+
+    /// expected socket closure errors are recognized.
+    #[test]
+    fn disconnect_errors() {
+        assert!(client_disconnect(ErrorKind::BrokenPipe));
+        assert!(client_disconnect(ErrorKind::ConnectionReset));
+    }
+
+    /// startup connection errors are retried only when the listener may still be starting.
+    #[test]
+    fn startup_errors() {
+        assert!(startup_retry(ErrorKind::ConnectionRefused));
+        assert!(startup_retry(ErrorKind::ConnectionReset));
+        assert!(!startup_retry(ErrorKind::PermissionDenied));
+    }
+
+    /// unrelated socket errors remain visible to the caller.
+    #[test]
+    fn other_errors() {
+        assert!(!client_disconnect(ErrorKind::PermissionDenied));
+        assert!(!client_disconnect(ErrorKind::Other));
+    }
 }

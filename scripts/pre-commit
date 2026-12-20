@@ -1,0 +1,8 @@
+#!/bin/sh
+# author: Walter Linhares
+# created: 2026-12-19
+# modified: 2026-12-19
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec python3 "$script_dir/check_standards.py" --staged

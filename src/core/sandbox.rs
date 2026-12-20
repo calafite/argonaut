@@ -1,28 +1,32 @@
-/// Networking syscalls blocked in the child seccomp sandbox.
+// author: Walter Linhares
+// created: 2026-06-23
+// modified: 2026-12-19
+
+/// networking syscalls blocked in the child seccomp sandbox.
 const NET_DENYLIST: [&str; 10] = [
     "socket", "connect", "accept", "accept4", "bind", "listen", "sendto", "recvfrom", "sendmsg",
     "recvmsg",
 ];
 
-/// Process creation and namespace manipulation syscalls always blocked by the sandbox.
+/// process creation and namespace manipulation syscalls always blocked by the sandbox.
 const PROC_DENYLIST: [&str; 5] = ["fork", "vfork", "ptrace", "unshare", "setns"];
 
-/// Thread creation syscalls blocked unless `SandboxConfig::allow_threads` is enabled.
+/// thread creation syscalls blocked unless `SandboxConfig::allow_threads` is enabled.
 const THREAD_SYSCALLS: [&str; 2] = ["clone", "clone3"];
 
-/// Destructive filesystem syscalls that fail with `EPERM` inside the sandbox.
+/// destructive filesystem syscalls that fail with `EPERM` inside the sandbox.
 const FS_DENYLIST: [&str; 7] = [
     "unlink", "unlinkat", "rmdir", "rename", "renameat", "chmod", "fchmod",
 ];
 
-/// Configuration options controlling syscall restrictions in the seccomp sandbox.
+/// configuration options controlling syscall restrictions in the seccomp sandbox.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SandboxConfig {
-    /// Whether thread creation syscalls (`clone`, `clone3`) are permitted (e.g. for sanitizers).
+    /// whether thread creation syscalls (`clone`, `clone3`) are permitted (e.g. for sanitizers).
     pub allow_threads: bool,
 }
 
-/// Installs a seccomp-BPF filter restricting networking, process spawning, and filesystem mutations.
+/// installs a seccomp-bpf filter restricting networking, process spawning, and filesystem mutations.
 #[cfg(target_os = "linux")]
 pub fn apply_sandbox(config: SandboxConfig) -> Result<(), String> {
     use libseccomp::{ScmpAction, ScmpFilterContext, error::SeccompError};
@@ -42,7 +46,7 @@ pub fn apply_sandbox(config: SandboxConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Registers a uniform seccomp `action` for each named syscall present on the host architecture.
+/// registers a uniform seccomp `action` for each named syscall present on the host architecture.
 fn register_rules(
     filter: &mut libseccomp::ScmpFilterContext,
     syscalls: &[&str],
