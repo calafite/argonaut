@@ -5,58 +5,78 @@
 use super::super::*;
 use super::BundleStrategy;
 use crate::bundler::comment::strip_comments;
-use crate::bundler::hygiene::BundleHygiene;
-use crate::bundler::includes::{IncludeEntry, IncludePruner};
+use crate::bundler::includes::IncludeEntry;
 use crate::bundler::lexer::LexUtil;
 use crate::bundler::local_strip::LocalStripper;
 use crate::bundler::macros::{MacroBlock, MacroShaker};
 use crate::bundler::options::ShakeOptions;
 use crate::bundler::resolver::{Resolver, parse_include};
 use anyhow::{Context, Result};
-use std::collections::{HashMap, HashSet, VecDeque};
+use ast::{ArityRange, BlockKind, MemberSpan};
+use resolve::SemanticResolver;
+use scope::{BlockRefs, ScopeWalker, ScopedRef, ValueRef};
+use slice::{AssemblyInput, SourceSlicer};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tree_sitter::{Node, Parser};
 
 mod ast;
+mod resolve;
+mod scope;
+mod slice;
 
-/// top-level declaration or preprocessor directive extracted from an included header.
+/// top-level declaration or preprocessor directive extracted from an included header or entry.
 #[derive(Debug, Clone)]
 struct CodeBlock {
-    /// source slice of the declaration or directive including any trailing semicolon.
-    raw_text: String,
+    /// canonical path of the header or entry file containing this block.
+    source_file: PathBuf,
 
-    /// symbols defined by this block that can satisfy dependencies of other blocks.
-    defined_symbols: Vec<String>,
+    /// whether this block originated in the entry translation unit.
+    is_entry: bool,
 
-    /// symbols referenced inside this block's signature, initializer, or body.
-    referenced_symbols: HashSet<String>,
-
-    /// whether this block must be retained unconditionally (e.g. non-guard preprocessor lines or
-    /// using declarations).
-    always_keep: bool,
-
-    /// whether this block defines or undefines a macro.
-    is_macro: bool,
-
-    /// whether this block is an `#undef` directive.
-    is_undef: bool,
-
-    /// macro identifier name when `is_macro` is true.
-    macro_name: Option<String>,
-
-    /// whether this block defines an overloaded C++ operator.
-    is_operator: bool,
+    /// whether this entry block is an unconditional reachability root.
+    is_root: bool,
 
     /// enclosing namespace stack at the point where this block was declared.
     namespaces: Vec<String>,
 
-    /// canonical path of the header file containing this block.
-    source_file: PathBuf,
+    /// per-segment `inline` namespace flags aligned with `namespaces`.
+    inline_mask: Vec<bool>,
+
+    /// symbols defined by this block that can satisfy dependencies of other blocks.
+    defined_symbols: Vec<String>,
+
+    /// whether this block declares a type (`struct`, `class`, `enum`, `union`, `typedef`, alias).
+    is_type: bool,
+
+    /// syntactic parameter count interval when this block declares a function or template.
+    arity: Option<ArityRange>,
+
+    /// owning type qualifier for out-of-line method declarations (`Point::print_debug`).
+    owner_type: Option<ScopedRef>,
+
+    /// base-class `ScopedRef` targets when this block defines a class or struct.
+    base_types: Vec<ScopedRef>,
+
+    /// semantic classification of this block.
+    kind: BlockKind,
+
+    /// four-channel references extracted for this block (header-only for classes with members).
+    refs: BlockRefs,
+
+    /// intra-class member spans and metadata when this block defines a class or struct.
+    members: Vec<MemberSpan>,
+
+    /// byte offset of `raw_text` start inside the parsed source buffer.
+    block_start: usize,
+
+    /// source slice of the declaration or directive including any trailing semicolon.
+    raw_text: String,
 }
 
-/// bundles C++ translation units using Tree-sitter AST parsing and reachability-based
-/// dead-code elimination across included library headers.
+/// bundles C++ translation units using Tree-sitter AST parsing and semantic reachability
+/// across included library headers and entry-file declarations.
 pub struct TreeSitterShaker {
     /// canonical paths of headers already parsed so diamond includes are processed once.
     visited_files: HashSet<PathBuf>,
@@ -64,11 +84,30 @@ pub struct TreeSitterShaker {
     /// unresolved system targets collected alongside provenance and conditional context.
     system_includes: Vec<IncludeEntry>,
 
-    /// ordered top-level blocks collected from all resolved local headers.
-    library_blocks: Vec<CodeBlock>,
+    /// ordered top-level blocks collected from local headers and optionally the entry file.
+    blocks: Vec<CodeBlock>,
 
-    /// dead-code elimination scope flags controlling local stripping and deduplication.
+    /// dead-code elimination scope flags controlling local stripping, entry/method shaking,
+    /// and include deduplication.
     options: ShakeOptions,
+}
+
+/// traversal state passed across AST block extraction calls.
+struct ExtractCtx<'a> {
+    /// UTF-8 source buffer being traversed.
+    source: &'a [u8],
+    /// include resolver for local header dependencies.
+    resolver: &'a Resolver,
+    /// canonical path of the file being extracted.
+    full_path: &'a Path,
+    /// reusable Tree-sitter parser for included headers.
+    parser: &'a mut Parser,
+    /// active enclosing namespace stack.
+    current_ns: Vec<String>,
+    /// per-segment `inline` namespace flags matching `current_ns`.
+    inline_mask: Vec<bool>,
+    /// whether extraction is running on the entry translation unit.
+    is_entry: bool,
 }
 
 /// supplies an empty starting state for tree-based bundling.
@@ -90,7 +129,7 @@ impl TreeSitterShaker {
         Self {
             visited_files: HashSet::new(),
             system_includes: Vec::new(),
-            library_blocks: Vec::new(),
+            blocks: Vec::new(),
             options,
         }
     }
@@ -125,67 +164,54 @@ impl TreeSitterShaker {
         let tree = parser
             .parse(&source, None)
             .context("Tree sitter failed to build syntax tree")?;
-        let mut current_ns = Vec::new();
-        self.extract_blocks(
-            tree.root_node(),
-            &source,
+        let mut ctx = ExtractCtx {
+            source: &source,
             resolver,
-            &full_path,
+            full_path: &full_path,
             parser,
-            &mut current_ns,
-        )?;
+            current_ns: Vec::new(),
+            inline_mask: Vec::new(),
+            is_entry: false,
+        };
+        self.extract_blocks(tree.root_node(), &mut ctx)?;
         Ok(())
     }
 
     /// walks the named children of node and extracts declarations, namespaces, and includes.
-    fn extract_blocks<'a>(
-        &mut self,
-        node: Node<'a>,
-        source: &[u8],
-        resolver: &Resolver,
-        full_path: &Path,
-        parser: &mut Parser,
-        current_ns: &mut Vec<String>,
-    ) -> Result<()> {
+    fn extract_blocks(&mut self, node: Node, ctx: &mut ExtractCtx<'_>) -> Result<()> {
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             if !child.is_named() || child.kind() == "comment" {
                 continue;
             }
-            self.extract_child(child, source, resolver, full_path, parser, current_ns)?;
+            self.extract_child(child, ctx)?;
         }
 
         Ok(())
     }
 
     /// processes a single named non-comment AST child, descending into namespaces and
-    /// include guards or records a code block.
-    fn extract_child<'a>(
-        &mut self,
-        child: Node<'a>,
-        source: &[u8],
-        resolver: &Resolver,
-        full_path: &Path,
-        parser: &mut Parser,
-        current_ns: &mut Vec<String>,
-    ) -> Result<()> {
+    /// include guards or records a semantic `CodeBlock`.
+    fn extract_child(&mut self, child: Node, ctx: &mut ExtractCtx<'_>) -> Result<()> {
         let kind = child.kind();
         if kind == "namespace_definition" {
-            let name = match child.child_by_field_name("name") {
-                Some(name_node) => name_node.utf8_text(source).unwrap_or_default().to_string(),
-                None => String::new(),
-            };
+            let (segs, mask) = BundleUtilities::namespace_path(child, ctx.source);
+            let pushed = segs.len();
             if let Some(body) = child.child_by_field_name("body") {
-                current_ns.push(name);
-                self.extract_blocks(body, source, resolver, full_path, parser, current_ns)?;
-                current_ns.pop();
+                ctx.current_ns.extend(segs);
+                ctx.inline_mask.extend(mask);
+                self.extract_blocks(body, ctx)?;
+                for _ in 0..pushed {
+                    ctx.current_ns.pop();
+                    ctx.inline_mask.pop();
+                }
             }
 
             return Ok(());
         }
 
         let guard_def = if kind == "preproc_ifdef" {
-            BundleUtilities::include_guard(child, source)
+            BundleUtilities::include_guard(child, ctx.source)
         } else {
             None
         };
@@ -201,7 +227,7 @@ impl TreeSitterShaker {
                 if guard_id == Some(inner.id()) || inner.id() == guard_def.id() {
                     continue;
                 }
-                self.extract_child(inner, source, resolver, full_path, parser, current_ns)?;
+                self.extract_child(inner, ctx)?;
             }
 
             return Ok(());
@@ -219,73 +245,120 @@ impl TreeSitterShaker {
             }
         }
 
-        let block_text = std::str::from_utf8(&source[child.start_byte()..end_byte])
-            .unwrap_or_default()
-            .trim();
+        let raw_slice =
+            std::str::from_utf8(&ctx.source[child.start_byte()..end_byte]).unwrap_or_default();
+        let lead_trim = raw_slice.len() - raw_slice.trim_start().len();
+        let block_start = child.start_byte() + lead_trim;
+        let block_text = raw_slice.trim();
         if block_text.starts_with("#pragma once") {
             return Ok(());
         }
 
         if let Some(include) = parse_include(block_text) {
-            if let Some(resolved) = resolver.resolve(&include, full_path) {
-                self.collect_header(&resolved, resolver, parser)?;
-            } else {
-                let formatted = BundleUtilities::format_include(&include.path, include.is_quote);
-                self.system_includes.push(IncludeEntry {
-                    header: formatted,
-                    source_file: full_path.to_path_buf(),
-                    conditional: false,
-                });
+            if !ctx.is_entry {
+                if let Some(resolved) = ctx.resolver.resolve(&include, ctx.full_path) {
+                    self.collect_header(&resolved, ctx.resolver, ctx.parser)?;
+                } else {
+                    let formatted =
+                        BundleUtilities::format_include(&include.path, include.is_quote);
+                    self.system_includes.push(IncludeEntry {
+                        header: formatted,
+                        source_file: ctx.full_path.to_path_buf(),
+                        conditional: false,
+                    });
+                }
             }
 
             return Ok(());
         }
 
-        let parsed_macro = if kind.starts_with("preproc_") {
-            MacroShaker::parse_directive(block_text, self.library_blocks.len())
-        } else {
-            None
-        };
-
-        let is_operator = BundleUtilities::has_operator(child);
-        let (is_macro, is_undef, macro_name, always_keep, defined, referenced) = match parsed_macro
+        if kind.starts_with("preproc_")
+            && let Some(macro_block) = MacroShaker::parse_directive(block_text, self.blocks.len())
         {
-            Some(macro_block) => {
-                let defined = if macro_block.is_undef {
-                    Vec::new()
-                } else {
-                    vec![macro_block.name.clone()]
-                };
-                (
-                    true,
-                    macro_block.is_undef,
-                    Some(macro_block.name),
-                    macro_block.always_keep,
-                    defined,
-                    macro_block.refs,
-                )
+            let mut refs = BlockRefs::default();
+            for name in macro_block.refs {
+                refs.value_refs.push(ValueRef {
+                    target: ScopedRef::unqualified(name),
+                    arity: None,
+                });
             }
-            None => (
-                false,
-                false,
-                None,
-                kind.starts_with("preproc_") || kind == "using_declaration",
-                BundleUtilities::declared_symbols(child, source),
-                BundleUtilities::referenced_symbols(child, source),
-            ),
+            let block_kind = if macro_block.is_undef {
+                BlockKind::MacroUndef {
+                    name: macro_block.name.clone(),
+                }
+            } else {
+                BlockKind::MacroDef {
+                    name: macro_block.name.clone(),
+                }
+            };
+            let defined = if macro_block.is_undef {
+                Vec::new()
+            } else {
+                vec![macro_block.name]
+            };
+            self.blocks.push(CodeBlock {
+                source_file: ctx.full_path.to_path_buf(),
+                is_entry: ctx.is_entry,
+                is_root: macro_block.always_keep,
+                namespaces: ctx.current_ns.clone(),
+                inline_mask: ctx.inline_mask.clone(),
+                defined_symbols: defined,
+                is_type: false,
+                arity: None,
+                owner_type: None,
+                base_types: Vec::new(),
+                kind: block_kind,
+                refs,
+                members: Vec::new(),
+                block_start,
+                raw_text: block_text.to_string(),
+            });
+            return Ok(());
+        }
+
+        let block_kind = BundleUtilities::classify_block(child, ctx.source);
+        let members = BundleUtilities::extract_members(child, ctx.source);
+        let mut refs = if !members.is_empty() {
+            BundleUtilities::class_header(child, ctx.source)
+        } else {
+            match &block_kind {
+                BlockKind::Operator { sig_refs, .. } => (**sig_refs).clone(),
+                _ => ScopeWalker::collect_body(child, ctx.source),
+            }
         };
 
-        self.library_blocks.push(CodeBlock {
-            raw_text: block_text.to_string(),
+        if kind.starts_with("preproc_") {
+            for cond_ident in BundleUtilities::cond_refs(child, ctx.source) {
+                refs.value_refs.push(ValueRef {
+                    target: ScopedRef::unqualified(cond_ident),
+                    arity: None,
+                });
+            }
+        }
+
+        let defined = BundleUtilities::declared_symbols(child, ctx.source);
+        let is_type = BundleUtilities::is_typename(child);
+        let arity = BundleUtilities::extract_arity(child, ctx.source);
+        let owner_type = BundleUtilities::extract_owner(child, ctx.source);
+        let base_types = BundleUtilities::extract_bases(child, ctx.source);
+        let is_root = ctx.is_entry && BundleUtilities::is_root(child, ctx.source);
+
+        self.blocks.push(CodeBlock {
+            source_file: ctx.full_path.to_path_buf(),
+            is_entry: ctx.is_entry,
+            is_root,
+            namespaces: ctx.current_ns.clone(),
+            inline_mask: ctx.inline_mask.clone(),
             defined_symbols: defined,
-            referenced_symbols: referenced,
-            always_keep,
-            is_macro,
-            is_undef,
-            macro_name,
-            is_operator,
-            namespaces: current_ns.clone(),
-            source_file: full_path.to_path_buf(),
+            is_type,
+            arity,
+            owner_type,
+            base_types,
+            kind: block_kind,
+            refs,
+            members,
+            block_start,
+            raw_text: block_text.to_string(),
         });
         Ok(())
     }
@@ -340,218 +413,34 @@ impl TreeSitterShaker {
         Ok(main_lines)
     }
 
-    /// collects the initial seed set of symbols referenced by the entry file and unconditionally
-    /// retained header blocks.
-    fn find_alive(&self, entry_refs: &HashSet<String>) -> HashSet<String> {
-        let mut alive = entry_refs.clone();
-        for block in &self.library_blocks {
-            if block.always_keep {
-                for reference in &block.referenced_symbols {
-                    alive.insert(reference.clone());
-                }
-            }
-        }
-
-        alive
-    }
-
-    /// runs fixed-point macro shaking seeded by entry references and surviving non-macro blocks.
-    fn shake_macros(
-        &self,
-        entry_refs: &HashSet<String>,
-        alive: &HashSet<String>,
-        kept_ops: &HashSet<usize>,
-    ) -> HashSet<usize> {
-        let mut seed_refs = entry_refs.clone();
+    /// runs fixed-point macro shaking over collected header (and entry when shaken) macros.
+    fn shake_macros(&self, seeds: &HashSet<String>) -> HashSet<usize> {
         let mut macro_blocks = Vec::new();
-        for (index, block) in self.library_blocks.iter().enumerate() {
-            if block.is_macro {
-                macro_blocks.push(MacroBlock {
-                    index,
-                    name: block.macro_name.clone().unwrap_or_default(),
-                    is_undef: block.is_undef,
-                    always_keep: block.always_keep,
-                    refs: block.referenced_symbols.clone(),
-                });
-            } else {
-                let is_kept = block.always_keep
-                    || kept_ops.contains(&index)
-                    || block
-                        .defined_symbols
-                        .iter()
-                        .any(|symbol| alive.contains(symbol));
-                if is_kept {
-                    for reference in &block.referenced_symbols {
-                        seed_refs.insert(reference.clone());
-                    }
-                }
-            }
-        }
-
-        MacroShaker::shake(&macro_blocks, &seed_refs)
-    }
-
-    /// expands referenced symbols breadth-first until dependencies stop growing.
-    /// also retains operators for live library types and returns reached names and operator indices.
-    fn tree_shake(&self, mut alive: HashSet<String>) -> (HashSet<String>, HashSet<usize>) {
-        let mut symbol_map: HashMap<String, Vec<usize>> = HashMap::new();
-        for (idx, block) in self.library_blocks.iter().enumerate() {
-            for symbol in &block.defined_symbols {
-                symbol_map.entry(symbol.clone()).or_default().push(idx);
-            }
-        }
-
-        let mut kept_ops = HashSet::new();
-
-        let mut seen_blocks = vec![false; self.library_blocks.len()];
-
-        let mut queue: VecDeque<String> = alive.iter().cloned().collect();
-        loop {
-            while let Some(symbol) = queue.pop_front() {
-                if let Some(indices) = symbol_map.get(&symbol) {
-                    for &idx in indices {
-                        if seen_blocks[idx] {
-                            continue;
-                        }
-                        seen_blocks[idx] = true;
-
-                        let block = &self.library_blocks[idx];
-                        for reference in &block.referenced_symbols {
-                            if alive.insert(reference.clone()) {
-                                queue.push_back(reference.clone());
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut added_op = false;
-            for (idx, block) in self.library_blocks.iter().enumerate() {
-                if !block.is_operator || kept_ops.contains(&idx) {
-                    continue;
-                }
-
-                let defined_alive = block
-                    .defined_symbols
-                    .iter()
-                    .any(|symbol| alive.contains(symbol));
-                let refs_lib = block.referenced_symbols.iter().any(|reference| {
-                    alive.contains(reference) && symbol_map.contains_key(reference)
-                });
-                if defined_alive || refs_lib {
-                    kept_ops.insert(idx);
-                    added_op = true;
-                    for reference in &block.referenced_symbols {
-                        if alive.insert(reference.clone()) {
-                            queue.push_back(reference.clone());
-                        }
-                    }
-                }
-            }
-
-            if !added_op {
-                break;
-            }
-        }
-        (alive, kept_ops)
-    }
-
-    /// reassembles hoisted system headers, retained library blocks grouped by namespace, and the
-    /// entry translation unit body.
-    fn reassemble(
-        &self,
-        main_lines: &[String],
-        entry_path: &Path,
-        alive: &HashSet<String>,
-        kept_ops: &HashSet<usize>,
-        kept_macros: &HashSet<usize>,
-    ) -> String {
-        let mut live_files = HashSet::new();
-        live_files.insert(entry_path.to_path_buf());
-
-        let mut kept_blocks = Vec::new();
-        for (index, block) in self.library_blocks.iter().enumerate() {
-            let is_alive = if block.is_macro {
-                kept_macros.contains(&index)
-            } else {
-                block.always_keep
-                    || kept_ops.contains(&index)
-                    || block
-                        .defined_symbols
-                        .iter()
-                        .any(|symbol| alive.contains(symbol))
-            };
-            if !is_alive {
+        for (index, block) in self.blocks.iter().enumerate() {
+            if block.is_entry && self.options.keep_entry {
                 continue;
             }
-
-            let clean_block = BundleHygiene::strip_block(&block.raw_text);
-            let trimmed_block = clean_block.trim();
-            if trimmed_block.is_empty() {
-                continue;
-            }
-
-            live_files.insert(block.source_file.clone());
-            kept_blocks.push((&block.namespaces, trimmed_block.to_string()));
-        }
-
-        let pruned_includes = IncludePruner::prune(
-            &self.system_includes,
-            &live_files,
-            entry_path,
-            self.options.dedup_includes,
-        );
-
-        let mut output = String::new();
-        output
-            .push_str("// ====================================================================\n");
-        output.push_str("// Bundled by Argonaut (Tree-Sitter AST Shaker)\n");
-        output.push_str(
-            "// ====================================================================\n\n",
-        );
-
-        for header in pruned_includes {
-            output.push_str(&format!("#include {}\n", header));
-        }
-
-        output.push('\n');
-
-        let mut current_ns: Vec<String> = Vec::new();
-        for (target_ns, block_text) in kept_blocks {
-            let mut common_len = 0usize;
-            for (curr, target) in current_ns.iter().zip(target_ns.iter()) {
-                if curr == target {
-                    common_len += 1;
-                } else {
-                    break;
+            match &block.kind {
+                BlockKind::MacroDef { name } | BlockKind::MacroUndef { name } => {
+                    let is_undef = matches!(block.kind, BlockKind::MacroUndef { .. });
+                    let refs: HashSet<String> = block
+                        .refs
+                        .value_refs
+                        .iter()
+                        .map(|val_ref| val_ref.target.name.clone())
+                        .collect();
+                    macro_blocks.push(MacroBlock {
+                        index,
+                        name: name.clone(),
+                        is_undef,
+                        always_keep: block.is_root,
+                        refs,
+                    });
                 }
+                _ => {}
             }
-
-            while current_ns.len() > common_len {
-                current_ns.pop();
-                output.push_str("}\n");
-            }
-
-            for space in target_ns.iter().skip(common_len) {
-                if space.is_empty() {
-                    output.push_str("namespace {\n");
-                } else {
-                    output.push_str(&format!("namespace {} {{\n", space));
-                }
-                current_ns.push(space.clone());
-            }
-
-            output.push_str(&block_text);
-            output.push_str("\n\n");
         }
-
-        while current_ns.pop().is_some() {
-            output.push_str("}\n");
-        }
-
-        let clean_entry = BundleHygiene::strip_block(&main_lines.join("\n"));
-        output.push_str(&clean_entry);
-        BundleHygiene::collapse_blanks(&output)
+        MacroShaker::shake(&macro_blocks, seeds)
     }
 }
 
@@ -559,6 +448,10 @@ impl BundleStrategy for TreeSitterShaker {
     /// parses entry and its transitive local headers, shakes unreachable declarations, and
     /// returns the single-file C++ bundle.
     fn bundle(&mut self, entry: &Path, resolver: &Resolver) -> Result<String> {
+        self.visited_files.clear();
+        self.system_includes.clear();
+        self.blocks.clear();
+
         let mut parser = Parser::new();
         parser
             .set_language(&tree_sitter_cpp::LANGUAGE.into())
@@ -574,23 +467,45 @@ impl BundleStrategy for TreeSitterShaker {
 
         let entry_clean = strip_comments(&String::from_utf8_lossy(&entry_bytes));
         let body_lines = self.parse_includes(&entry_clean, &entry_path, resolver, &mut parser)?;
+        let body_text = body_lines.join("\n");
 
         let main_tree = parser
-            .parse(&entry_bytes, None)
+            .parse(body_text.as_bytes(), None)
             .context("Failed to parse main entry file")?;
-        let entry_refs = BundleUtilities::referenced_symbols(main_tree.root_node(), &entry_bytes);
-        let initial_alive = self.find_alive(&entry_refs);
+        let mut ctx = ExtractCtx {
+            source: body_text.as_bytes(),
+            resolver,
+            full_path: &entry_path,
+            parser: &mut parser,
+            current_ns: Vec::new(),
+            inline_mask: Vec::new(),
+            is_entry: true,
+        };
+        self.extract_blocks(main_tree.root_node(), &mut ctx)?;
 
-        let (alive_symbols, kept_operators) = self.tree_shake(initial_alive);
-        let kept_macros = self.shake_macros(&entry_refs, &alive_symbols, &kept_operators);
+        let resolved = SemanticResolver::resolve(&self.blocks, self.options);
+        let mut macro_seeds = resolved.macro_seeds.clone();
+        if self.options.keep_entry {
+            BundleUtilities::extract_idents(&body_text, &mut macro_seeds);
+        }
 
-        let output = self.reassemble(
-            &body_lines,
-            &entry_path,
-            &alive_symbols,
-            &kept_operators,
-            &kept_macros,
-        );
+        let kept_macros = self.shake_macros(&macro_seeds);
+        let entry_text = if self.options.keep_entry {
+            Some(body_text.as_str())
+        } else {
+            None
+        };
+
+        let output = SourceSlicer::assemble(AssemblyInput {
+            blocks: &self.blocks,
+            resolved: &resolved,
+            kept_macros: &kept_macros,
+            sys_includes: &self.system_includes,
+            entry_path: &entry_path,
+            entry_text,
+            keep_methods: self.options.keep_methods,
+            dedup_includes: self.options.dedup_includes,
+        });
         Ok(output)
     }
 }
@@ -616,8 +531,8 @@ mod tests {
         dir
     }
 
-    /// verifies transitive dependencies and live operator overloads are retained while unreachable
-    /// declarations are removed across nested guarded headers.
+    /// verifies transitive dependencies and live operator overloads are retained while unused
+    /// operators and unreachable declarations are removed across nested guarded headers.
     #[test]
     fn bundle_reachability() {
         let dir = temp_workspace("argo_ts_test");
@@ -671,7 +586,7 @@ mod tests {
         let bundled = shaker.bundle(&main_cpp, &resolver).unwrap();
         assert!(bundled.contains("#include <iostream>"));
         assert!(bundled.contains("struct Point"));
-        assert!(bundled.contains("operator+("));
+        assert!(!bundled.contains("operator+("));
         assert!(bundled.contains("operator<<("));
         assert!(bundled.contains("used_helper"));
         assert!(!bundled.contains("unused_helper"));
