@@ -1,0 +1,8 @@
+# Overhead Command Shared Object Symbol
+ 70.00% app app [.] main_loop
+ 20.00% app app [.] parse_input
+ 10.00% app app [.] hash_data
+  5.00% app app [.] allocate
+  2.00% app app [.] cleanup
+  0.30% app app [.] ignored
+invalid row

@@ -1,0 +1,7 @@
+5.00: 0x1000: add eax, ebx
+2.00: 0x1001: mov eax, [rbx + 4]
+4.00: 0x1002: call worker
+1.00: 0x1003: below threshold
+3.00: 0x1004: sub eax, 1
+1.50: 0x1005: cmp eax, 0
+invalid row

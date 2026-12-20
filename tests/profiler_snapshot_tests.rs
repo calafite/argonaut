@@ -1,3 +1,8 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+//! snapshot persistence, metric trends, and command-line integration tests.
+
 mod common;
 
 use argonaut::cli::app::{Cli, Commands};
@@ -13,9 +18,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Verifies `ProjectLayout::profiles_dir` and `ProjectLayout::profile_snapshot` resolve expected paths.
+/// check expected workspace paths for profile snapshots.
 #[test]
-fn project_layout_resolves_profile_snapshot_paths() {
+fn layout_paths() {
     let layout = ProjectLayout::new("/tmp/sample_problem");
     assert_eq!(
         layout.profiles_dir("solution"),
@@ -27,12 +32,12 @@ fn project_layout_resolves_profile_snapshot_paths() {
     );
 }
 
-/// Verifies `Profiler::save_snapshot` and `Profiler::load_snapshot` round-trip JSON payloads accurately.
+/// verify JSON save and load operations preserve the complete snapshot.
 #[test]
-fn save_and_load_snapshot_round_trips_json() {
+fn snapshot_roundtrip() {
     let workspace = TempWorkspace::new("argo_prof_snap_rt");
     let layout = ProjectLayout::new(&workspace.path);
-    let snap_path = layout.profile_snapshot("sol", "baseline");
+    let snapshot_path = layout.profile_snapshot("sol", "baseline");
 
     let mut metrics = BTreeMap::new();
     metrics.insert("cycles".to_string(), 123456.0);
@@ -46,16 +51,16 @@ fn save_and_load_snapshot_round_trips_json() {
         metrics,
     };
 
-    Profiler::save_snapshot(&snap_path, &snapshot).expect("save_snapshot should succeed");
-    assert!(snap_path.exists());
+    Profiler::save_snapshot(&snapshot_path, &snapshot).expect("save_snapshot should succeed");
+    assert!(snapshot_path.exists());
 
-    let loaded = Profiler::load_snapshot(&snap_path).expect("load_snapshot should succeed");
+    let loaded = Profiler::load_snapshot(&snapshot_path).expect("load_snapshot should succeed");
     assert_eq!(loaded, snapshot);
 }
 
-/// Verifies `classify_delta` distinguishes higher-is-better IPC metrics from lower-is-better metrics.
+/// check higher-is-better IPC metrics and lower-is-better metrics across thresholds.
 #[test]
-fn classify_metric_delta_handles_directions_and_neutral_threshold() {
+fn metric_trends() {
     assert_eq!(classify_delta("ipc", 0.15), MetricTrend::Improved);
     assert_eq!(classify_delta("ipc", -0.15), MetricTrend::Regressed);
     assert_eq!(classify_delta("mca_ipc", 0.05), MetricTrend::Improved);
@@ -82,43 +87,43 @@ fn classify_metric_delta_handles_directions_and_neutral_threshold() {
     );
 }
 
-/// Verifies `Profiler::profile_with` rejects invalid snapshot names cleanly.
+/// reject invalid save and diff names before profile execution.
 #[test]
-fn execute_profile_with_options_rejects_invalid_snapshot_names() {
+fn invalid_names() {
     let config = Configuration::default();
 
-    let bad_save = ProfileOptions {
+    let invalid_save = ProfileOptions {
         target: None,
         input: None,
         save: Some("../bad"),
         diff: None,
     };
-    let save_err = Profiler::profile_with(bad_save, &config)
+    let save_error = Profiler::profile_with(invalid_save, &config)
         .expect_err("invalid --save name must be rejected");
     assert!(
-        save_err.to_string().contains("path separators"),
-        "unexpected error for bad save name: {save_err}"
+        save_error.to_string().contains("path separators"),
+        "unexpected error for bad save name: {save_error}"
     );
 
-    let bad_diff = ProfileOptions {
+    let invalid_diff = ProfileOptions {
         target: None,
         input: None,
         save: None,
         diff: Some("../bad"),
     };
-    let diff_err = Profiler::profile_with(bad_diff, &config)
+    let diff_error = Profiler::profile_with(invalid_diff, &config)
         .expect_err("invalid --diff name must be rejected");
     assert!(
-        diff_err.to_string().contains("path separators"),
-        "unexpected error for bad diff name: {diff_err}"
+        diff_error.to_string().contains("path separators"),
+        "unexpected error for bad diff name: {diff_error}"
     );
 }
 
-/// Verifies `Profiler::profile_with` fails cleanly when the `--diff` baseline is missing.
+/// report a clear error when the requested baseline is absent.
 #[test]
-fn execute_profile_with_options_rejects_missing_baseline_snapshot() {
+fn missing_baseline() {
     let workspace = TempWorkspace::new("argo_prof_missing_diff");
-    let _cwd = CwdGuard::enter(&workspace.path);
+    let _working_directory = CwdGuard::enter(&workspace.path);
     let layout = ProjectLayout::new(&workspace.path);
     fs::create_dir_all(layout.cache_dir()).expect("failed to create .argo dir");
     let binary = layout.binary("sol");
@@ -132,18 +137,18 @@ fn execute_profile_with_options_rejects_missing_baseline_snapshot() {
         diff: Some("nonexistent"),
     };
 
-    let err =
+    let profile_error =
         Profiler::profile_with(options, &config).expect_err("missing baseline snapshot must fail");
-    let msg = err.to_string();
+    let error_text = profile_error.to_string();
     assert!(
-        msg.contains("nonexistent") && msg.contains("not found"),
-        "unexpected error for missing baseline: {msg}"
+        error_text.contains("nonexistent") && error_text.contains("not found"),
+        "unexpected error for missing baseline: {error_text}"
     );
 }
 
-/// Verifies CLI argument parsing wires `argo profile --save <NAME> --diff <NAME>` properly.
+/// check CLI parsing preserves save and diff option values.
 #[test]
-fn cli_parses_profile_save_and_diff_flags() {
+fn profile_flags() {
     let cli = Cli::try_parse_from([
         "argo", "profile", "sol", "--save", "after", "--diff", "before",
     ])
@@ -159,9 +164,9 @@ fn cli_parses_profile_save_and_diff_flags() {
     }
 }
 
-/// Verifies `parse_mca_output` and `run_mca` in `src/core/profiler.py` via `python3 -B`.
+/// exercise multi-region MCA parsing and metric emission through Python.
 #[test]
-fn python_profiler_parses_multi_region_mca_and_emits_structured_metrics() {
+fn mca_regions() {
     let workspace = TempWorkspace::new("argo_prof_py_mca");
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let profiler_py = repo_root.join("src/core/profiler.py");
@@ -191,10 +196,10 @@ profiler_path = sys.argv[1]
 asm_path = sys.argv[2]
 
 spec = importlib.util.spec_from_file_location("argo_profiler", profiler_path)
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
+profiler = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(profiler)
 
-multi_region_stdout = """
+multi_stdout = """
 [0] Code Region - hot_loop
 
 Iterations:        100
@@ -220,7 +225,7 @@ IPC:               0.67
 Block RThroughput: 1.0
 """
 
-parsed = mod.parse_mca_output(multi_region_stdout)
+parsed = profiler.parse_mca(multi_stdout)
 assert len(parsed) == 2, f"expected 2 regions, got {parsed}"
 assert parsed[0][0] == "hot_loop", parsed[0]
 assert parsed[0][1]["Total Cycles"] == 103.0
@@ -241,32 +246,32 @@ Total uOps:        40
 IPC:               0.95
 Block RThroughput: 0.3
 """
-unnamed = mod.parse_mca_output(unnamed_stdout)
+unnamed = profiler.parse_mca(unnamed_stdout)
 assert len(unnamed) == 1 and unnamed[0][0] is None, unnamed
 assert unnamed[0][1]["Total Cycles"] == 42.0
 
-single_no_header = """
+single_stdout = """
 Total Cycles:      55
 Total uOps:        50
 IPC:               0.91
 Block RThroughput: 0.4
 """
-single = mod.parse_mca_output(single_no_header)
+single = profiler.parse_mca(single_stdout)
 assert len(single) == 1 and single[0][0] is None, single
 assert single[0][1]["IPC"] == 0.91
 
 if shutil.which("llvm-mca") is not None:
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        mod.run_mca(asm_path)
-    out = buf.getvalue()
-    assert "@@ARGO_STAT@@[hot_loop]" in out, out
-    assert "@@ARGO_STAT@@[tail_loop]" in out, out
-    assert "@@ARGO_METRIC@@mca_cycles@@" in out, out
-    assert "@@ARGO_METRIC@@mca_ipc@@" in out, out
-    assert "@@ARGO_METRIC@@mca_rthroughput@@" in out, out
-    assert "@@ARGO_METRIC@@mca_hot_loop_cycles@@" in out, out
-    assert "@@ARGO_METRIC@@mca_tail_loop_cycles@@" in out, out
+    output_buffer = io.StringIO()
+    with contextlib.redirect_stdout(output_buffer):
+        profiler.run_mca(asm_path)
+    output_text = output_buffer.getvalue()
+    assert "@@ARGO_STAT@@[hot_loop]" in output_text, output_text
+    assert "@@ARGO_STAT@@[tail_loop]" in output_text, output_text
+    assert "@@ARGO_METRIC@@mca_cycles@@" in output_text, output_text
+    assert "@@ARGO_METRIC@@mca_ipc@@" in output_text, output_text
+    assert "@@ARGO_METRIC@@mca_rthroughput@@" in output_text, output_text
+    assert "@@ARGO_METRIC@@mca_hot_loop_cycles@@" in output_text, output_text
+    assert "@@ARGO_METRIC@@mca_tail_loop_cycles@@" in output_text, output_text
 "##;
 
     let output = Command::new("python3")

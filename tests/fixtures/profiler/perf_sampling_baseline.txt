@@ -1,0 +1,14 @@
+@@ARGO_SECTION@@Instruction-Level CPU Hotspots (perf sampling)
+@@ARGO_INFO@@Top Function Hotspots:
+@@ARGO_INFO@@  70.00% app app [.] main_loop
+@@ARGO_INFO@@  20.00% app app [.] parse_input
+@@ARGO_INFO@@  10.00% app app [.] hash_data
+@@ARGO_INFO@@  5.00% app app [.] allocate
+@@ARGO_INFO@@  2.00% app app [.] cleanup
+@@ARGO_INFO@@
+@@ARGO_INFO@@Top Instruction-Level Assembly Hotspots:
+@@ARGO_INFO@@   5.00% at 0x0x1000: add eax, ebx
+@@ARGO_INFO@@   4.00% at 0x0x1002: call worker
+@@ARGO_INFO@@   3.00% at 0x0x1004: sub eax, 1
+@@ARGO_INFO@@   2.00% at 0x0x1001: mov eax, [rbx + 4]
+@@ARGO_INFO@@   1.50% at 0x0x1005: cmp eax, 0

@@ -1,3 +1,8 @@
+// author: Walter Linhares
+// created: 2026-12-07
+// modified: 2026-12-19
+//! snapshot persistence, metric trends, and comparison rendering.
+
 use super::{ProfileOptions, Profiler};
 use crate::core::scaffold::Scaffold;
 use crate::utils::paths::ProjectLayout;
@@ -9,29 +14,33 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Persisted snapshot of structured numeric profiler metrics for a target binary.
+/// persisted snapshot of structured numeric profiler metrics for one target binary.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct ProfileSnapshot {
-    /// User-supplied snapshot identifier.
+    /// user-supplied snapshot identifier.
     pub name: String,
-    /// Unix epoch timestamp in seconds when the snapshot was captured.
+    /// Unix epoch timestamp in seconds at capture time.
     pub timestamp_secs: u64,
-    /// Collected numeric metrics keyed by canonical metric identifier.
+    /// numeric measurements keyed by canonical metric identifier.
     pub metrics: BTreeMap<String, f64>,
 }
 
-/// Direction of change for a profiled metric relative to a baseline snapshot.
+/// direction of change for a profiled metric relative to its baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricTrend {
-    /// Metric moved in a favorable direction (e.g., higher IPC or lower cycles/misses/size).
+    /// metric moved favorably, such as higher IPC or fewer cycles, misses, or bytes.
     Improved,
-    /// Metric moved in an unfavorable direction.
+    /// metric moved unfavorably relative to its baseline.
     Regressed,
-    /// Metric change is negligible (`|delta| < 1e-9`) or non-finite.
+    /// change is non-finite or smaller than the neutral threshold.
     Neutral,
 }
 
-/// Classifies a metric change (`current - baseline`) as improved, regressed, or neutral.
+/// classify a metric delta as improved, regressed, or neutral.
+///
+/// prefer higher IPC; for other metrics, prefer lower values. non-finite and near-zero
+/// changes are neutral. delta is the current value minus the baseline value.
+/// return the trend classification without failing.
 pub fn classify_delta(metric: &str, delta: f64) -> MetricTrend {
     if !delta.is_finite() || delta.abs() < 1e-9 {
         return MetricTrend::Neutral;
@@ -52,39 +61,49 @@ pub fn classify_delta(metric: &str, delta: f64) -> MetricTrend {
 }
 
 impl Profiler {
-    /// Classifies a metric change (`current - baseline`) as improved, regressed, or neutral.
+    /// classify a metric delta using the shared trend rules.
+    ///
+    /// metric identifies the measurement, and delta is current minus baseline.
+    /// return the trend classification.
     pub fn classify_delta(metric: &str, delta: f64) -> MetricTrend {
         classify_delta(metric, delta)
     }
 
-    /// Serializes `snapshot` as pretty-printed JSON at `path`, creating parent directories if needed.
+    /// save a snapshot as pretty-printed JSON and create missing parent directories.
+    ///
+    /// path selects the destination and snapshot supplies the persisted values.
+    /// return contextual errors on directory creation, serialization, or writing failure.
     pub fn save_snapshot(path: &Path, snapshot: &ProfileSnapshot) -> Result<()> {
         if let Some(parent) = path.parent() {
-            let dir_err = || {
+            let directory_error = || {
                 format!(
                     "Failed to create profile snapshot directory '{}'",
                     parent.display()
                 )
             };
-            fs::create_dir_all(parent).with_context(dir_err)?;
+            fs::create_dir_all(parent).with_context(directory_error)?;
         }
 
         let payload = serde_json::to_string_pretty(snapshot)
             .context("Failed to serialize profile snapshot")?;
-        let write_err = || format!("Failed to write profile snapshot '{}'", path.display());
-        fs::write(path, format!("{payload}\n")).with_context(write_err)
+        let write_error = || format!("Failed to write profile snapshot '{}'", path.display());
+        fs::write(path, format!("{payload}\n")).with_context(write_error)
     }
 
-    /// Reads and deserializes a `ProfileSnapshot` JSON file from `path`.
+    /// load one snapshot from a JSON file at the supplied path.
+    ///
+    /// return contextual errors for read failures or malformed JSON.
     pub fn load_snapshot(path: &Path) -> Result<ProfileSnapshot> {
-        let read_err = || format!("Failed to read profile snapshot '{}'", path.display());
-        let raw = fs::read_to_string(path).with_context(read_err)?;
+        let read_error = || format!("Failed to read profile snapshot '{}'", path.display());
+        let raw = fs::read_to_string(path).with_context(read_error)?;
 
-        let parse_err = || format!("Failed to parse profile snapshot '{}'", path.display());
-        serde_json::from_str(&raw).with_context(parse_err)
+        let parse_error = || format!("Failed to parse profile snapshot '{}'", path.display());
+        serde_json::from_str(&raw).with_context(parse_error)
     }
 
-    /// Validates `--save` and `--diff` snapshot names upfront using workspace naming rules.
+    /// validate optional save and diff names before profiler work begins.
+    ///
+    /// apply workspace naming rules and return the first validation error, if any.
     pub(super) fn validate_names(options: &ProfileOptions<'_>) -> Result<()> {
         if let Some(save_name) = options.save {
             Scaffold::validate_name(save_name)?;
@@ -95,7 +114,9 @@ impl Profiler {
         Ok(())
     }
 
-    /// Loads an existing baseline snapshot for `stem` and `name`, failing clearly if missing.
+    /// load a named baseline for the selected target stem.
+    ///
+    /// return a clear error when the snapshot is absent or cannot be parsed.
     pub(super) fn load_baseline(
         layout: &ProjectLayout,
         stem: &str,
@@ -113,20 +134,22 @@ impl Profiler {
         Self::load_snapshot(&path)
     }
 
-    /// Persists captured `metrics` as a timestamped snapshot named `name` under `.argo/profiles/<stem>`.
+    /// persist captured metrics with the current Unix timestamp under workspace profiles.
+    ///
+    /// report the saved path after a successful write and propagate persistence errors.
     pub(super) fn persist_snapshot(
         layout: &ProjectLayout,
         stem: &str,
         name: &str,
         metrics: BTreeMap<String, f64>,
     ) -> Result<()> {
-        let timestamp_secs = SystemTime::now()
+        let timestamp_seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         let snapshot = ProfileSnapshot {
             name: name.to_string(),
-            timestamp_secs,
+            timestamp_secs: timestamp_seconds,
             metrics,
         };
         let path = layout.profile_snapshot(stem, name);
@@ -139,7 +162,9 @@ impl Profiler {
         Ok(())
     }
 
-    /// Prints a colorized comparison table contrasting `current` metrics against `baseline`.
+    /// render a sorted table comparing baseline and current metrics.
+    ///
+    /// represent measurements missing from either side as unavailable.
     pub(super) fn render_diff(baseline: &ProfileSnapshot, current: &BTreeMap<String, f64>) {
         Ui::section(format!("Profile Comparison vs '{}'", baseline.name));
 
@@ -161,32 +186,32 @@ impl Profiler {
         );
 
         for key in keys {
-            let base_opt = baseline.metrics.get(key).copied();
-            let curr_opt = current.get(key).copied();
-            Self::render_row(key, base_opt, curr_opt, metric_width);
+            let baseline_value = baseline.metrics.get(key).copied();
+            let current_value = current.get(key).copied();
+            Self::render_row(key, baseline_value, current_value, metric_width);
         }
     }
 
-    /// Renders a single aligned row in the snapshot comparison table.
+    /// render one aligned row with trend colors and unavailable cells for missing values.
     fn render_row(metric: &str, baseline: Option<f64>, current: Option<f64>, metric_width: usize) {
-        let base_str = match baseline {
-            Some(val) => Self::format_value(metric, val),
+        let baseline_text = match baseline {
+            Some(value) => Self::format_value(metric, value),
             None => "-".to_string(),
         };
-        let curr_str = match current {
-            Some(val) => Self::format_value(metric, val),
+        let current_text = match current {
+            Some(value) => Self::format_value(metric, value),
             None => "-".to_string(),
         };
 
-        let (delta_cell, pct_cell) = match (baseline, current) {
-            (Some(base_val), Some(curr_val)) => {
-                let delta = curr_val - base_val;
+        let (delta_cell, percent_cell) = match (baseline, current) {
+            (Some(baseline_value), Some(current_value)) => {
+                let delta = current_value - baseline_value;
                 let trend = classify_delta(metric, delta);
-                let delta_raw = Self::format_delta(metric, delta);
-                let pct_raw = Self::format_pct(base_val, delta);
+                let delta_text = Self::format_delta(metric, delta);
+                let percent_text = Self::format_percent(baseline_value, delta);
                 (
-                    Self::color_trend(&format!("{delta_raw:>14}"), trend),
-                    Self::color_trend(&format!("{pct_raw:>10}"), trend),
+                    Self::color_trend(&format!("{delta_text:>14}"), trend),
+                    Self::color_trend(&format!("{percent_text:>10}"), trend),
                 )
             }
             _ => (
@@ -198,15 +223,15 @@ impl Profiler {
         println!(
             "  {:<width$}  {:>14}  {:>14}  {}  {}",
             metric,
-            base_str,
-            curr_str,
+            baseline_text,
+            current_text,
             delta_cell,
-            pct_cell,
+            percent_cell,
             width = metric_width
         );
     }
 
-    /// Formats a metric value according to whether `metric` represents an integer count or a rate.
+    /// format integer-like counts without decimals and other metrics with two decimals.
     fn format_value(metric: &str, value: f64) -> String {
         if Self::is_integer(metric) && value.fract().abs() < 1e-9 {
             format!("{value:.0}")
@@ -215,7 +240,7 @@ impl Profiler {
         }
     }
 
-    /// Formats a signed metric difference for display in the comparison table.
+    /// format a signed metric difference for the comparison table.
     fn format_delta(metric: &str, delta: f64) -> String {
         if Self::is_integer(metric) && delta.fract().abs() < 1e-9 {
             format!("{delta:+.0}")
@@ -226,16 +251,16 @@ impl Profiler {
         }
     }
 
-    /// Formats a relative percentage change string for a non-zero baseline value.
-    fn format_pct(base_val: f64, delta: f64) -> String {
-        if base_val.abs() > 1e-12 {
-            format!("{:+.2}%", (delta / base_val) * 100.0)
+    /// format a relative percentage change or mark a zero baseline unavailable.
+    fn format_percent(baseline_value: f64, delta: f64) -> String {
+        if baseline_value.abs() > 1e-12 {
+            format!("{:+.2}%", (delta / baseline_value) * 100.0)
         } else {
             "n/a".to_string()
         }
     }
 
-    /// Returns `true` when `metric` measures an integer cycle, instruction, or byte count.
+    /// identify metrics that represent integer cycle, instruction, or byte counts.
     fn is_integer(metric: &str) -> bool {
         metric == "cycles"
             || metric == "instructions"
@@ -243,7 +268,7 @@ impl Profiler {
             || metric.ends_with("_bytes")
     }
 
-    /// Applies terminal color styling matching `trend` to a pre-formatted table cell.
+    /// apply terminal color styling that reflects the selected metric trend.
     fn color_trend(text: &str, trend: MetricTrend) -> ColoredString {
         match trend {
             MetricTrend::Improved => text.green(),
