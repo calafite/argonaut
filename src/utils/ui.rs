@@ -1,11 +1,14 @@
+// author: Walter Linhares
+// created: 2026-06-05
+// modified: 2026-12-19
 use colored::{ColoredString, Colorize};
 use std::fmt::Display;
 
-/// Terminal UI formatting helpers for status messages, metadata, and test results.
+/// terminal ui formatting helpers for status messages, metadata, and test results.
 pub struct Ui;
 
 impl Ui {
-    /// Prints a prominent cyan section header surrounded by blank lines.
+    /// prints a prominent cyan section header surrounded by blank lines.
     pub fn section<S: Display>(title: S) {
         println!(
             "\n{} {}\n",
@@ -14,50 +17,60 @@ impl Ui {
         );
     }
 
-    /// Prints an informational message prefixed with a cyan icon.
+    /// prints an informational message prefixed with a cyan icon.
     pub fn info<S: Display>(msg: S) {
         println!("  {}  {}", "".cyan(), msg);
     }
 
-    /// Prints a success message prefixed with a green checkmark.
+    /// prints a success message prefixed with a green checkmark.
     pub fn ok<S: Display>(msg: S) {
         println!("  {}  {}", "✔".green(), msg);
     }
 
-    /// Prints an error message prefixed with a red cross.
+    /// prints an error message prefixed with a red cross.
     pub fn fail<S: Display>(msg: S) {
         println!("  {}  {}", "✘".red(), msg);
     }
 
-    /// Prints a warning message prefixed with a yellow warning icon.
+    /// prints a warning message prefixed with a yellow warning icon.
     pub fn warn<S: Display>(msg: S) {
         println!("  {}  {}", "⚠".yellow(), msg);
     }
 
-    /// Prints a dimmed `[key]` label followed by its value.
+    /// prints a dimmed `[key]` label followed by its value.
     pub fn meta<K: Display, V: Display>(key: K, value: V) {
         println!("  {:<12} {}", format!("[{}]", key).dimmed(), value);
     }
 
-    /// Formats `nanos` into milliseconds and prints an execution timing line.
+    /// formats `nanos` into milliseconds and prints an execution timing line.
     pub fn time(nanos: u128) {
-        let ms = nanos as f64 / 1_000_000.0;
-        println!("  {}  {}", "⏱".dimmed(), format!("{ms:.4} ms").dimmed());
+        let milliseconds = nanos as f64 / 1_000_000.0;
+        println!(
+            "  {}  {}",
+            "⏱".dimmed(),
+            format!("{milliseconds:.4} ms").dimmed()
+        );
     }
 
-    /// Prints a formatted test result row with execution time in milliseconds.
+    /// prints a formatted test result row with execution time in milliseconds.
     pub fn test_result(id: &str, code: &str, time_ms: f64, desc: &str) {
         Self::render_result(id, code, time_ms, None, desc);
     }
 
-    /// Prints a formatted test result row with execution time and optional peak memory usage.
+    /// prints a formatted test result row with execution time and optional peak memory usage.
     pub fn test_metric(id: &str, code: &str, time_ms: f64, peak_kb: Option<u64>, desc: &str) {
         Self::render_result(id, code, time_ms, peak_kb, desc);
     }
 
-    /// Renders a styled test case outcome row with runtime and optional memory metrics.
-    fn render_result(id: &str, code: &str, time_ms: f64, peak_kb: Option<u64>, desc: &str) {
-        let (color_code, color_desc) = Self::style_outcome(code, desc);
+    /// renders a styled test case outcome row with runtime and optional memory metrics.
+    fn render_result(
+        id: &str,
+        verdict_code: &str,
+        time_ms: f64,
+        peak_kb: Option<u64>,
+        description: &str,
+    ) {
+        let (color_code, color_desc) = Self::style_outcome(verdict_code, description);
         let metrics = Self::format_metrics(time_ms, peak_kb);
 
         println!(
@@ -69,32 +82,34 @@ impl Ui {
         );
     }
 
-    /// Applies terminal color styling to a test verdict badge and its description.
-    fn style_outcome(code: &str, desc: &str) -> (ColoredString, ColoredString) {
-        match code {
-            "AC" => (code.green().bold(), desc.green()),
-            "WA" => (code.red().bold(), desc.red()),
-            "RTE" => (code.yellow().bold(), desc.yellow()),
-            "TLE" => (code.yellow().bold(), desc.yellow()),
-            "MLE" => (code.red().bold(), desc.red()),
-            _ => (code.magenta().bold(), desc.magenta()),
+    /// applies terminal color styling to a test verdict badge and its description.
+    fn style_outcome(verdict_code: &str, description: &str) -> (ColoredString, ColoredString) {
+        match verdict_code {
+            "AC" => (verdict_code.green().bold(), description.green()),
+            "WA" => (verdict_code.red().bold(), description.red()),
+            "RTE" => (verdict_code.yellow().bold(), description.yellow()),
+            "TLE" => (verdict_code.yellow().bold(), description.yellow()),
+            "MLE" => (verdict_code.red().bold(), description.red()),
+            _ => (verdict_code.magenta().bold(), description.magenta()),
         }
     }
 
-    /// Formats runtime in milliseconds and, when positive, peak RSS in KB or MB.
+    /// formats runtime in milliseconds and, when positive, peak RSS in KB or MB.
     fn format_metrics(time_ms: f64, peak_kb: Option<u64>) -> String {
         match peak_kb {
-            Some(kb) if kb >= 1024 => {
-                format!("({:.2} ms, {:.2} MB)", time_ms, kb as f64 / 1024.0)
+            Some(memory_kb) if memory_kb >= 1024 => {
+                format!("({:.2} ms, {:.2} MB)", time_ms, memory_kb as f64 / 1024.0)
             }
-            Some(kb) if kb > 0 => format!("({:.2} ms, {} KB)", time_ms, kb),
+            Some(memory_kb) if memory_kb > 0 => format!("({:.2} ms, {} KB)", time_ms, memory_kb),
             _ => format!("({:.2} ms)", time_ms),
         }
     }
 
-    /// Formats a byte count into a human-readable `B`, `KB`, or `MB` string.
+    /// formats a byte count into a human-readable byte, kilobyte, or megabyte string.
     pub fn format_bytes(bytes: u64) -> String {
+        /// number of bytes in a kibibyte for formatted size output.
         const KB: u64 = 1024;
+        /// number of bytes in a mebibyte for formatted size output.
         const MB: u64 = 1024 * 1024;
 
         if bytes >= MB {
@@ -106,16 +121,16 @@ impl Ui {
         }
     }
 
-    /// Prints a truncated side-by-side comparison of expected and actual test outputs.
+    /// prints a truncated side-by-side comparison of expected and actual test outputs.
     pub fn test_diff(actual: &str, expected: &str) {
-        let actual_trunc = Self::truncate(actual.trim(), 100);
-        let expected_trunc = Self::truncate(expected.trim(), 100);
+        let actual_preview = Self::truncate(actual.trim(), 100);
+        let expected_preview = Self::truncate(expected.trim(), 100);
 
-        println!("      {} {}", "Expected:".dimmed(), expected_trunc);
-        println!("      {} {}", "Actual:  ".dimmed(), actual_trunc);
+        println!("      {} {}", "Expected:".dimmed(), expected_preview);
+        println!("      {} {}", "Actual:  ".dimmed(), actual_preview);
     }
 
-    /// Prints the aggregate pass count summary after a test suite completes.
+    /// prints the aggregate pass count summary after a test suite completes.
     pub fn test_summary(passed: usize, total: usize) {
         println!(
             "\n  Passed {} / {} tests",
@@ -124,27 +139,28 @@ impl Ui {
         );
     }
 
-    /// Collapses newlines into ` ↵ ` markers and truncates strings exceeding `max_chars`.
+    /// collapses newlines into ` ↵ ` markers and truncates strings exceeding `max_chars`.
     fn truncate(text: &str, max_chars: usize) -> String {
-        let mut flat = text.replace('\n', " ↵ ");
-        if flat.chars().count() > max_chars {
-            let end: usize = flat
+        let mut flattened_text = text.replace('\n', " ↵ ");
+        if flattened_text.chars().count() > max_chars {
+            let end: usize = flattened_text
                 .char_indices()
-                .map(|(idx, _)| idx)
+                .map(|(byte_index, _)| byte_index)
                 .nth(max_chars)
-                .unwrap_or(flat.len());
-            flat.truncate(end);
-            flat.push_str("...");
+                .unwrap_or(flattened_text.len());
+            flattened_text.truncate(end);
+            flattened_text.push_str("...");
         }
-        flat
+        flattened_text
     }
 }
 
+/// tests display formatting for runtime and byte metrics.
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Verifies `format_metrics` omits zero or absent memory and scales KB/MB thresholds.
+    /// verifies runtime formatting omits zero or absent memory and scales memory_kb/mb thresholds.
     #[test]
     fn metrics_thresholds() {
         assert_eq!(Ui::format_metrics(12.345, None), "(12.35 ms)");
@@ -157,7 +173,7 @@ mod tests {
         assert_eq!(Ui::format_metrics(1.5, Some(2560)), "(1.50 ms, 2.50 MB)");
     }
 
-    /// Verifies `format_bytes` scales `B`, `KB`, and `MB` boundaries accurately.
+    /// verifies byte formatting scales byte, kilobyte, and megabyte boundaries accurately.
     #[test]
     fn byte_formatting() {
         assert_eq!(Ui::format_bytes(0), "0 B");

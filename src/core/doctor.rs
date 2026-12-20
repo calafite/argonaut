@@ -1,3 +1,6 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
 use crate::core::compiler::Compiler;
 use crate::utils::process::ProcessUtil;
 use crate::utils::ui::Ui;
@@ -6,44 +9,44 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Maximum duration to wait for a `--version` or `-V` probe before terminating the child process.
+/// maximum duration to wait for a `--version` or `-v` probe before terminating the child process.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Clipboard utility names probed during environment diagnostics.
+/// clipboard utility names probed during environment diagnostics.
 const CLIPBOARD_TOOLS: [&str; 4] = ["wl-copy", "xclip", "xsel", "pbcopy"];
 
-/// Availability state of an external toolchain executable.
+/// availability state of an external toolchain executable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolStatus {
-    /// Executable was located at `path` with an optional reported version line.
+    /// executable was located at `path` with an optional reported version line.
     Available {
-        /// Resolved filesystem path to the executable.
+        /// resolved filesystem path to the executable.
         path: PathBuf,
-        /// First non-empty version string returned by the executable, if any.
+        /// first non-empty version string returned by the executable, if any.
         version: Option<String>,
     },
-    /// Executable could not be resolved on `PATH` or was not runnable.
+    /// executable could not be resolved on `PATH` or was not runnable.
     Missing,
 }
 
-/// Diagnostic check entry describing a probed toolchain binary and its availability.
+/// diagnostic check entry describing a probed toolchain binary and its availability.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCheck {
-    /// Command name or invocation string probed for the tool.
+    /// command name or invocation string probed for the tool.
     pub name: String,
-    /// Human-readable description of the role the tool plays in Argonaut.
+    /// human-readable description of the role the tool plays in Argonaut.
     pub role: String,
-    /// Whether Argonaut core workflows depend on this tool being present.
+    /// whether Argonaut core workflows depend on this tool being present.
     pub required: bool,
-    /// Resolved availability and version status for this tool.
+    /// resolved availability and version status for this tool.
     pub status: ToolStatus,
 }
 
-/// Environment diagnostics service for probing compilers, profilers, debuggers, and system limits.
+/// environment diagnostics service for probing compilers, profilers, debuggers, and system limits.
 pub struct Doctor;
 
 impl Doctor {
-    /// Resolves `name` on `PATH` and captures its version banner when available.
+    /// resolves `name` on `PATH` and captures its version banner when available.
     pub fn check_tool(name: &str) -> ToolStatus {
         let token = match name.split_whitespace().next() {
             Some(token) => token,
@@ -59,12 +62,13 @@ impl Doctor {
         ToolStatus::Available { path, version }
     }
 
-    /// Reads `/proc/sys/kernel/perf_event_paranoid` on Linux and returns `(level, allowed)`.
+    /// reads `/proc/sys/kernel/perf_event_paranoid` on Linux and returns `(level, allowed)`.
     pub fn perf_status() -> Option<(i32, bool)> {
         #[cfg(target_os = "linux")]
         {
-            let raw = std::fs::read_to_string("/proc/sys/kernel/perf_event_paranoid").ok()?;
-            let level = raw.trim().parse::<i32>().ok()?;
+            let raw_contents =
+                std::fs::read_to_string("/proc/sys/kernel/perf_event_paranoid").ok()?;
+            let level = raw_contents.trim().parse::<i32>().ok()?;
             Some((level, level <= 1))
         }
         #[cfg(not(target_os = "linux"))]
@@ -73,10 +77,10 @@ impl Doctor {
         }
     }
 
-    /// Probes the standard Argonaut C++, debugging, profiling, assembly, and clipboard toolchain.
+    /// probes the standard Argonaut C++, debugging, profiling, assembly, and clipboard toolchain.
     pub fn collect_report() -> Vec<ToolCheck> {
         let cross_compiler = Compiler::cross_compiler("g++");
-        let specs: [(&str, &str, bool); 14] = [
+        let tool_specs: [(&str, &str, bool); 14] = [
             ("g++", "Primary C++ compiler", true),
             ("clang++", "Alternative C++ compiler", false),
             ("clang-format", "C++ code formatter", false),
@@ -97,7 +101,7 @@ impl Doctor {
             ("pbcopy", "macOS clipboard utility", false),
         ];
 
-        specs
+        tool_specs
             .into_iter()
             .map(|(name, role, required)| ToolCheck {
                 name: name.to_string(),
@@ -108,7 +112,7 @@ impl Doctor {
             .collect()
     }
 
-    /// Runs full environment diagnostics and renders tool, kernel, and clipboard status.
+    /// runs full environment diagnostics and renders tool, kernel, and clipboard status.
     pub fn execute_doctor() -> Result<()> {
         Ui::section("Environment Diagnostics");
 
@@ -124,12 +128,12 @@ impl Doctor {
         Ok(())
     }
 
-    /// Prints a single tool diagnostic line using `Ui::ok`, `Ui::fail`, or `Ui::warn`.
+    /// prints a single tool diagnostic line using `Ui::ok`, `Ui::fail`, or `Ui::warn`.
     fn render_check(check: &ToolCheck) {
         match &check.status {
             ToolStatus::Available { path, version } => {
                 let detail = match version {
-                    Some(ver) => format!("{} ({}, {})", check.role, path.display(), ver),
+                    Some(version) => format!("{} ({}, {})", check.role, path.display(), version),
                     None => format!("{} ({})", check.role, path.display()),
                 };
                 Ui::ok(format!("{:<24} {}", check.name, detail));
@@ -145,7 +149,7 @@ impl Doctor {
         }
     }
 
-    /// Prints the Linux `perf_event_paranoid` status and remediation command when restricted.
+    /// prints the Linux `perf_event_paranoid` status and remediation command when restricted.
     fn render_perf() {
         match Self::perf_status() {
             Some((level, true)) => {
@@ -164,7 +168,7 @@ impl Doctor {
         }
     }
 
-    /// Prints a summary indicating whether any supported system clipboard utility is installed.
+    /// prints a summary indicating whether any supported system clipboard utility is installed.
     fn render_clip(report: &[ToolCheck]) {
         let available: Vec<&str> = report
             .iter()
@@ -182,7 +186,7 @@ impl Doctor {
         }
     }
 
-    /// Queries `--version` for `path`, falling back to `-V` for `size`.
+    /// queries `--version` for `path`, falling back to `-v` for `size`.
     fn probe_version(path: &Path, token: &str) -> Option<String> {
         if let Some(version) = Self::run_probe(path, "--version") {
             return Some(version);
@@ -199,12 +203,11 @@ impl Doctor {
         None
     }
 
-    /// Runs `path` with `flag` under a short timeout guard and extracts the first non-empty line.
+    /// runs `path` with `flag` under a short timeout guard and extracts the first non-empty line.
     fn run_probe(path: &Path, flag: &str) -> Option<String> {
-        let mut cmd = Command::new(path);
-        cmd.arg(flag).stdin(Stdio::null());
-
-        let output = ProcessUtil::run_timeout(&mut cmd, PROBE_TIMEOUT).ok()?;
+        let mut command = Command::new(path);
+        command.arg(flag).stdin(Stdio::null());
+        let output = ProcessUtil::run_timeout(&mut command, PROBE_TIMEOUT).ok()?;
         if !output.status.success() {
             return None;
         }
@@ -218,7 +221,7 @@ impl Doctor {
         Self::first_line(&stderr)
     }
 
-    /// Returns the first trimmed non-empty line from `text`.
+    /// returns the first trimmed non-empty line from `text`.
     fn first_line(text: &str) -> Option<String> {
         text.lines()
             .map(str::trim)
