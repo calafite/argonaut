@@ -1,3 +1,10 @@
+// author: Walter Linhares
+// created: 2026-07-11
+// modified: 2026-12-19
+
+mod evaluation;
+use evaluation::ProblemLimits;
+
 use crate::config::settings::Configuration;
 use crate::core::compiler::{BuildArguments, Compiler};
 use crate::core::runner::{ExecutionResult, Runner, RunnerFlags};
@@ -7,57 +14,47 @@ use crate::utils::temp::TempFile;
 use crate::utils::ui::Ui;
 use anyhow::{Context, Result};
 use colored::Colorize;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Options customizing test validation, case filtering, custom checkers, and stale binary rebuilds.
+/// options customizing test validation, case filtering, custom checkers, and stale binary rebuilds.
 #[derive(Debug, Clone, Default)]
 pub struct TestOptions {
-    /// Optional absolute/relative floating-point tolerance for numeric token comparisons.
+    /// optional absolute/relative floating-point tolerance for numeric token comparisons.
     pub eps: Option<f64>,
-    /// Whether non-numeric token comparisons ignore ASCII case differences.
+    /// whether non-numeric token comparisons ignore ascii case differences.
     pub ignore_case: bool,
-    /// Optional path to a custom checker source (`.cpp`) or executable binary.
+    /// optional path to a custom checker source (`.cpp`) or executable binary.
     pub checker: Option<PathBuf>,
-    /// Optional case ID filter restricting suite execution to a single test case.
+    /// optional case id filter restricting suite execution to a single test case.
     pub case_filter: Option<String>,
-    /// Whether stale compiled binaries should be rebuilt automatically before running tests.
+    /// whether stale compiled binaries should be rebuilt automatically before running tests.
     pub rebuild: bool,
 }
 
-/// Summary counts returned after running a test suite.
+/// summary counts returned after running a test suite.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SuiteSummary {
-    /// Number of executed test cases that received an `AC` verdict.
+    /// number of executed test cases that received an `AC` verdict.
     pub passed: usize,
-    /// Total number of test cases executed in the suite run.
+    /// total number of test cases executed in the suite run.
     pub total: usize,
 }
 
-/// Compiled or prebuilt custom checker binary metadata for suite evaluation.
+/// compiled or prebuilt custom checker binary metadata for suite evaluation.
 #[derive(Debug, Clone)]
 struct PreparedChecker {
-    /// Path to the executable checker binary.
+    /// path to the executable checker binary.
     binary: PathBuf,
-    /// Whether the checker binary was compiled with ASan/UBSan instrumentation.
+    /// whether the checker binary was compiled with ASan/UBSan instrumentation.
     is_sanitizer: bool,
 }
 
-/// Time and memory constraints extracted from problem header comments in a source file.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ProblemLimits {
-    /// Maximum allowed runtime per test case in milliseconds.
-    time_limit_ms: Option<u64>,
-    /// Maximum allowed memory per test case in megabytes.
-    memory_limit_mb: Option<usize>,
-}
-
-/// Executes compiled solutions against sample and custom test suites.
+/// executes compiled solutions against sample and custom test suites.
 pub struct Tester;
 
 impl Tester {
-    /// Resolves the test target binary, warns if stale, and runs its suite or interactive fallback.
+    /// resolves the test target binary, warns if stale, and runs its suite or interactive fallback.
     pub fn execute_test(target: Option<&str>, force_input: bool, no_input: bool) -> Result<()> {
         Self::test_with(
             target,
@@ -68,7 +65,7 @@ impl Tester {
         )
     }
 
-    /// Resolves the test target binary, handles stale rebuilds, and runs the suite with `options`.
+    /// resolves the test target binary, handles stale rebuilds, and runs the suite with `options`.
     pub fn test_with(
         target: Option<&str>,
         force_input: bool,
@@ -102,7 +99,7 @@ impl Tester {
         Runner::run(&binary, use_file)
     }
 
-    /// Rebuilds a stale `binary` from `source_path` preserving recorded metadata or falling back to `config`.
+    /// rebuilds a stale `binary` from `source_path` preserving recorded metadata or falling back to `config`.
     fn rebuild_binary(
         binary: &Path,
         source_path: &Path,
@@ -130,14 +127,29 @@ impl Tester {
         Compiler::build(args)
     }
 
-    /// Saves sample test cases for `problem_name` relative to `.`, removing any pre-existing
-    /// `in_*.txt` and `out_*.txt` files first.
+    /// saves the provided test cases under the current problem's test directory.
+    /// existing sample files are removed first; filesystem failures are returned.
+    ///
+    /// # parameters
+    /// - `problem_name`: problem whose sample directory receives the cases.
+    /// - `tests`: input and expected-output pairs to persist.
+    ///
+    /// # returns
+    /// success after every case is written, or the first filesystem error.
     pub fn save_tests(problem_name: &str, tests: &[TestCase]) -> Result<()> {
         Self::save_dir(Path::new("."), problem_name, tests)
     }
 
-    /// Saves sample test cases for `problem_name` into `<base_dir>/<problem_name>/.argo/tests/<problem_name>/`,
-    /// removing any pre-existing `in_*.txt` and `out_*.txt` files first.
+    /// saves the provided test cases beneath the supplied base directory.
+    /// existing sample files are removed first; filesystem failures are returned.
+    ///
+    /// # parameters
+    /// - `base_dir`: directory containing the problem directory.
+    /// - `problem_name`: problem whose sample directory receives the cases.
+    /// - `tests`: input and expected-output pairs to persist.
+    ///
+    /// # returns
+    /// success after every case is written, or the first filesystem error.
     pub fn save_dir(base_dir: &Path, problem_name: &str, tests: &[TestCase]) -> Result<()> {
         let layout = ProjectLayout::new(base_dir.join(problem_name));
         let test_dir = layout.tests_dir(problem_name);
@@ -166,7 +178,7 @@ impl Tester {
         Ok(())
     }
 
-    /// Removes pre-existing `in_*.txt` and `out_*.txt` files from `test_dir`.
+    /// removes pre-existing `in_*.txt` and `out_*.txt` files from `test_dir`.
     fn clear_tests(test_dir: &Path) -> Result<()> {
         let read_err = || format!("Failed to read test directory: {}", test_dir.display());
         let entries = fs::read_dir(test_dir).with_context(read_err)?;
@@ -199,18 +211,18 @@ impl Tester {
         Ok(())
     }
 
-    /// Discovers and executes numbered `in_<id>.txt`/`out_<id>.txt` test pairs for `binary`.
+    /// discovers and executes numbered `in_<id>.txt`/`out_<id>.txt` test pairs for `binary`.
     pub fn run_suite(binary: &Path) -> Result<usize> {
         Self::suite_with(binary, &TestOptions::default())
     }
 
-    /// Discovers and executes test cases for `binary` using `options`, returning total cases run.
+    /// discovers and executes test cases for `binary` using `options`, returning total cases run.
     pub fn suite_with(binary: &Path, options: &TestOptions) -> Result<usize> {
         let summary = Self::suite_report(binary, options)?;
         Ok(summary.total)
     }
 
-    /// Discovers and executes test cases for `binary` using `options`, returning pass and total counts.
+    /// discovers and executes test cases for `binary` using `options`, returning pass and total counts.
     pub fn suite_report(binary: &Path, options: &TestOptions) -> Result<SuiteSummary> {
         let stem = binary.file_stem().unwrap_or_default().to_string_lossy();
         let layout = ProjectLayout::from_binary(binary);
@@ -245,7 +257,7 @@ impl Tester {
             None => None,
         };
 
-        let limits = Self::parse_limits(binary);
+        let limits = evaluation::Evaluation::parse_limits(binary);
         let is_san = Runner::has_sanitizer(binary);
         let flags = RunnerFlags {
             time_limit_ms: limits.time_limit_ms,
@@ -296,7 +308,7 @@ impl Tester {
         Ok(SuiteSummary { passed, total })
     }
 
-    /// Scans `test_dir` for paired `in_<id>.txt` and `out_<id>.txt` files sorted numerically.
+    /// scans `test_dir` for paired `in_<id>.txt` and `out_<id>.txt` files sorted numerically.
     fn discover_cases(test_dir: &Path) -> Vec<(String, PathBuf, PathBuf)> {
         if !test_dir.exists() || !test_dir.is_dir() {
             return Vec::new();
@@ -327,7 +339,7 @@ impl Tester {
         test_cases
     }
 
-    /// Compiles a `.cpp` custom checker or validates an existing checker executable path.
+    /// compiles a `.cpp` custom checker or validates an existing checker executable path.
     fn prepare_checker(checker_path: &Path) -> Result<PathBuf> {
         let is_cpp = checker_path
             .extension()
@@ -347,7 +359,7 @@ impl Tester {
         Ok(checker_path.to_path_buf())
     }
 
-    /// Classifies a single test execution result, renders its UI row, and returns `true` for `AC`.
+    /// classifies a single test execution result, renders its ui row, and returns `true` for `AC`.
     #[allow(clippy::too_many_arguments)]
     fn eval_case(
         binary: &Path,
@@ -369,7 +381,7 @@ impl Tester {
             return false;
         }
 
-        if Self::is_mle(result, limits.memory_limit_mb) {
+        if evaluation::Evaluation::is_mle(result, limits.memory_limit_mb) {
             Ui::test_metric(id, "MLE", time_ms, peak_kb, "Memory Limit Exceeded");
             return false;
         }
@@ -407,7 +419,7 @@ impl Tester {
         false
     }
 
-    /// Runs a prepared custom checker binary with `<in> <actual> <expected>` arguments and renders the verdict.
+    /// runs a prepared custom checker binary with `<in> <actual> <expected>` arguments and renders the verdict.
     fn eval_checker(
         checker: &PreparedChecker,
         in_file: &Path,
@@ -467,19 +479,12 @@ impl Tester {
         false
     }
 
-    /// Returns `true` when peak RSS exceeds `memory_limit` or an aborted run threw `std::bad_alloc`.
+    /// returns `true` when peak RSS exceeds `memory_limit` or an aborted run threw `std::bad_alloc`.
     pub(crate) fn is_mle(result: &ExecutionResult, memory_limit: Option<usize>) -> bool {
-        let limit_mb = match memory_limit {
-            Some(megabytes) => megabytes,
-            None => return false,
-        };
-
-        let rss_overrun = result.peak_memory_kb > (limit_mb as u64) * 1024;
-        let bad_alloc = !result.status.success() && result.stderr.contains("std::bad_alloc");
-        rss_overrun || bad_alloc
+        evaluation::Evaluation::is_mle(result, memory_limit)
     }
 
-    /// Returns `true` when `signal` is a fatal crash signal eligible for automated GDB tracing.
+    /// returns `true` when `signal` is a fatal crash signal eligible for automated GDB tracing.
     fn is_crash(signal: Option<i32>) -> bool {
         #[cfg(unix)]
         {
@@ -495,97 +500,9 @@ impl Tester {
         }
     }
 
-    /// Compares `actual` and `expected` outputs token-by-token honoring `options.eps` and `options.ignore_case`.
+    /// compares `actual` and `expected` outputs token-by-token honoring `options.eps` and `options.ignore_case`.
     pub fn check_output(actual: &str, expected: &str, options: &TestOptions) -> bool {
-        let mut actual_iter = actual.split_whitespace();
-        let mut expected_iter = expected.split_whitespace();
-
-        loop {
-            match (actual_iter.next(), expected_iter.next()) {
-                (None, None) => return true,
-                (Some(actual_tok), Some(expected_tok)) => {
-                    if !Self::tokens_match(actual_tok, expected_tok, options) {
-                        return false;
-                    }
-                }
-                _ => return false,
-            }
-        }
-    }
-
-    /// Evaluates whether a single pair of output tokens matches under `options`.
-    fn tokens_match(actual: &str, expected: &str, options: &TestOptions) -> bool {
-        match options.eps {
-            Some(tolerance) => match (actual.parse::<f64>(), expected.parse::<f64>()) {
-                (Ok(actual_num), Ok(expected_num))
-                    if actual_num.is_finite() && expected_num.is_finite() =>
-                {
-                    let diff = (actual_num - expected_num).abs();
-                    let scale = 1.0_f64.max(expected_num.abs());
-                    diff <= tolerance * scale
-                }
-                _ => Self::compare_tokens(actual, expected, options.ignore_case),
-            },
-            None => Self::compare_tokens(actual, expected, options.ignore_case),
-        }
-    }
-
-    /// Compares two non-numeric output tokens using exact or ASCII case-insensitive equality.
-    fn compare_tokens(actual: &str, expected: &str, ignore_case: bool) -> bool {
-        if ignore_case {
-            actual.eq_ignore_ascii_case(expected)
-        } else {
-            actual == expected
-        }
-    }
-
-    /// Parses `Time Limit:` and `Memory Limit:` headers from the source file corresponding to `binary`.
-    fn parse_limits(binary: &Path) -> ProblemLimits {
-        let stem = match binary.file_stem() {
-            Some(raw_stem) => raw_stem.to_string_lossy(),
-            None => return ProblemLimits::default(),
-        };
-        let source_file = match Compiler::read_meta(binary) {
-            Some(meta) => meta.source_path,
-            None => ProjectLayout::from_binary(binary).source_file(&stem),
-        };
-
-        if !source_file.exists() {
-            return ProblemLimits::default();
-        }
-
-        let file = match File::open(source_file) {
-            Ok(raw_file) => raw_file,
-            Err(_) => return ProblemLimits::default(),
-        };
-        let reader = BufReader::new(file);
-        let mut limits = ProblemLimits::default();
-
-        for line in reader.lines().map_while(Result::ok) {
-            if limits.time_limit_ms.is_none() {
-                limits.time_limit_ms = Self::parse_header(&line, "Time Limit:");
-            }
-            if limits.memory_limit_mb.is_none() {
-                limits.memory_limit_mb = Self::parse_header(&line, "Memory Limit:")
-                    .and_then(|megabytes| usize::try_from(megabytes).ok());
-            }
-            if limits.time_limit_ms.is_some() && limits.memory_limit_mb.is_some() {
-                break;
-            }
-        }
-
-        limits
-    }
-
-    /// Extracts the leading unsigned integer immediately following `label` in a comment line.
-    fn parse_header(line: &str, label: &str) -> Option<u64> {
-        let (_, limit_part) = line.split_once(label)?;
-        let num_part: String = limit_part
-            .chars()
-            .skip_while(|ch| ch.is_whitespace())
-            .take_while(|ch| ch.is_ascii_digit())
-            .collect();
-        num_part.parse::<u64>().ok()
+        evaluation::Evaluation::check_output(actual, expected, options)
     }
 }
 
@@ -596,7 +513,7 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
 
-    /// Verifies `parse_limits` extracts both time and memory headers from the source file.
+    /// verifies `parse_limits` extracts both time and memory headers from the source file.
     #[test]
     fn header_limits() {
         let workspace = TempDir::create("limits").expect("create temp dir");
@@ -608,7 +525,7 @@ mod tests {
         .expect("write source");
 
         let binary = ProjectLayout::from_source(&source).binary("problem");
-        let limits = Tester::parse_limits(&binary);
+        let limits = evaluation::Evaluation::parse_limits(&binary);
         assert_eq!(
             limits,
             ProblemLimits {
@@ -618,7 +535,7 @@ mod tests {
         );
     }
 
-    /// Verifies `is_mle` detects RSS overruns and `std::bad_alloc` failures.
+    /// verifies `is_mle` detects RSS overruns and `std::bad_alloc` failures.
     #[test]
     fn mle_classification() {
         let rss_exceeded = ExecutionResult {

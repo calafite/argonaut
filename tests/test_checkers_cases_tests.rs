@@ -1,3 +1,7 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
 mod common;
 
 use argonaut::cli::app::{CaseSubcommand, Cli, Commands};
@@ -13,8 +17,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-/// Writes `source` to `<dir>/<stem>.cpp`, compiles it with `g++` C++20, and returns `(source_path, binary_path, tests_dir)`.
-fn compile_cpp_solution(dir: &Path, stem: &str, source: &str) -> (PathBuf, PathBuf, PathBuf) {
+/// writes `source` to `<dir>/<stem>.cpp`, compiles it with `g++` C++20, and returns `(source_path, binary_path, tests_dir)`.
+fn compile_solution(dir: &Path, stem: &str, source: &str) -> (PathBuf, PathBuf, PathBuf) {
     let source_path = dir.join(format!("{stem}.cpp"));
     fs::write(&source_path, source).expect("failed to write C++ solution");
     let args = BuildArguments::new()
@@ -28,10 +32,10 @@ fn compile_cpp_solution(dir: &Path, stem: &str, source: &str) -> (PathBuf, PathB
     (source_path, binary, tests_dir)
 }
 
-/// Verifies `Tester::check_output` handles absolute/relative `--eps`, non-numeric
-/// mismatches, `NaN` failures, and `--ignore-case` comparisons.
+/// verifies output comparison applies numeric tolerance and optional case folding.
+/// nonnumeric mismatches, non-finite numbers, and unequal token counts must fail.
 #[test]
-fn validate_output_handles_eps_and_ignore_case() {
+fn output_options() {
     let eps_opts = TestOptions {
         eps: Some(1e-6),
         ..TestOptions::default()
@@ -63,10 +67,10 @@ fn validate_output_handles_eps_and_ignore_case() {
     assert!(Tester::check_output("OK 3.141592", "ok 3.14159", &combined));
 }
 
-/// Verifies custom `.cpp` checker compilation and execution accepts distinct valid permutations
-/// summing to the target and rejects an invalid sum with `WA`.
+/// verifies a custom checker accepts valid permutations whose values sum to the target.
+/// a wrong sum must be rejected with a wrong-answer result.
 #[test]
-fn custom_cpp_checker_accepts_valid_permutations_and_rejects_invalid_sum() {
+fn checker_results() {
     let workspace = TempWorkspace::new("argo_custom_checker");
 
     let solution_src = concat!(
@@ -84,7 +88,7 @@ fn custom_cpp_checker_accepts_valid_permutations_and_rejects_invalid_sum() {
         "    return 0;\n",
         "}\n",
     );
-    let (_, binary, tests_dir) = compile_cpp_solution(&workspace.path, "perm_sol", solution_src);
+    let (_, binary, tests_dir) = compile_solution(&workspace.path, "perm_sol", solution_src);
 
     fs::write(tests_dir.join("in_1.txt"), "10\n").expect("write in_1");
     fs::write(tests_dir.join("out_1.txt"), "6 4\n").expect("write out_1");
@@ -131,9 +135,9 @@ fn custom_cpp_checker_accepts_valid_permutations_and_rejects_invalid_sum() {
     );
 }
 
-/// Verifies `--case` runs only the requested case ID and errors when the requested ID does not exist.
+/// verifies `--case` runs only the requested case id and errors when the requested id does not exist.
 #[test]
-fn case_filter_runs_selected_case_and_errors_when_missing() {
+fn case_filter() {
     let workspace = TempWorkspace::new("argo_case_filter");
     let source = concat!(
         "#include <iostream>\n",
@@ -144,7 +148,7 @@ fn case_filter_runs_selected_case_and_errors_when_missing() {
         "    return 0;\n",
         "}\n",
     );
-    let (_, binary, tests_dir) = compile_cpp_solution(&workspace.path, "double_it", source);
+    let (_, binary, tests_dir) = compile_solution(&workspace.path, "double_it", source);
 
     fs::write(tests_dir.join("in_1.txt"), "3\n").expect("write in_1");
     fs::write(tests_dir.join("out_1.txt"), "999\n").expect("write out_1");
@@ -177,10 +181,10 @@ fn case_filter_runs_selected_case_and_errors_when_missing() {
     );
 }
 
-/// Verifies `test_with` with `rebuild: true` recompiles a stale binary so the
-/// updated v2 output passes the suite.
+/// verifies test execution rebuilds a stale binary when rebuilding is enabled.
+/// the rebuilt program must produce the expected updated output.
 #[test]
-fn execute_test_with_rebuild_recompiles_stale_binary() {
+fn test_rebuild() {
     let workspace = TempWorkspace::new("argo_rebuild_stale");
     let _cwd = CwdGuard::enter(&workspace.path);
     let v1_source = concat!(
@@ -191,7 +195,7 @@ fn execute_test_with_rebuild_recompiles_stale_binary() {
         "}\n",
     );
     let (source_path, binary, tests_dir) =
-        compile_cpp_solution(&workspace.path, "versioned", v1_source);
+        compile_solution(&workspace.path, "versioned", v1_source);
 
     fs::write(tests_dir.join("in_1.txt"), "").expect("write in_1");
     fs::write(tests_dir.join("out_1.txt"), "v2\n").expect("write out_1");
@@ -258,9 +262,9 @@ fn execute_test_with_rebuild_recompiles_stale_binary() {
     );
 }
 
-/// Verifies `CaseManager` add, numeric-sorted list (`1, 2, 10`), and remove lifecycle plus errors.
+/// verifies `CaseManager` add, numeric-sorted list (`1, 2, 10`), and remove lifecycle plus errors.
 #[test]
-fn case_manager_add_list_numeric_sort_and_remove() {
+fn case_lifecycle() {
     let workspace = TempWorkspace::new("argo_case_mgr");
     let tests_dir = workspace.path.join(".argo").join("tests").join("sol");
 
@@ -302,10 +306,10 @@ fn case_manager_add_list_numeric_sort_and_remove() {
     assert!(invalid_err.to_string().contains("Invalid"));
 }
 
-/// Verifies `Runner::run_args` forwards CLI arguments and CLI parsing accepts
-/// the new `test` flags and `case` subcommands.
+/// verifies runner argument forwarding and parsing of test and case options.
+/// the runner output must preserve arguments and the parser must accept both command groups.
 #[test]
-fn runner_with_args_and_cli_parsing_work() {
+fn runner_args() {
     let workspace = TempWorkspace::new("argo_args_cli");
     let script = workspace.path.join("echo_args.sh");
     fs::write(

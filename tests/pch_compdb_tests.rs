@@ -1,3 +1,7 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
 mod common;
 
 use argonaut::config::settings::{BuildConfig, Configuration, ScaffoldConfig};
@@ -10,8 +14,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Checks whether `g++` is installed and can preprocess `<bits/stdc++.h>` on this host.
-fn gcc_has_bits_stdc() -> bool {
+/// checks whether `g++` is installed and can preprocess `<bits/stdc++.h>` on this host.
+fn supports_bits() -> bool {
     let mut command = Command::new("g++");
     command
         .args(["-E", "-x", "c++", "-", "-o", "/dev/null"])
@@ -35,10 +39,10 @@ fn gcc_has_bits_stdc() -> bool {
     }
 }
 
-/// Verifies `PchManager::uses_bits` detects `<bits/stdc++.h>` directives with arbitrary whitespace
-/// while rejecting comments, unrelated headers, and missing files.
+/// verifies precompiled-header detection accepts valid and spaced standard-library includes.
+/// commented directives, unrelated headers, and missing files must remain false matches.
 #[test]
-fn uses_bits_stdc_handles_true_false_and_whitespace() {
+fn bits_detection() {
     let workspace = TempWorkspace::new("argo_pch_detect");
 
     let standard = workspace.path.join("standard.cpp");
@@ -75,16 +79,16 @@ fn uses_bits_stdc_handles_true_false_and_whitespace() {
     assert!(!PchManager::uses_bits(&missing));
 }
 
-/// Verifies `PchManager::cache_key` is deterministic and diverges when compiler, version, standard,
-/// mode, debug, or sanitizer inputs change.
+/// verifies the precompiled-header cache key is deterministic for identical inputs.
+/// changing compiler, version, standard, mode, debug, or sanitizer inputs changes the key.
 #[test]
-fn cache_key_is_deterministic_and_diverges_across_inputs() {
+fn cache_key() {
     let base = PchManager::cache_key("g++", "g++ (GCC) 14.2.1", 20, "", false, false);
     let repeat = PchManager::cache_key("g++", "g++ (GCC) 14.2.1", 20, "", false, false);
 
     assert_eq!(base, repeat);
     assert_eq!(base.len(), 16);
-    assert!(base.chars().all(|ch| ch.is_ascii_hexdigit()));
+    assert!(base.chars().all(|character| character.is_ascii_hexdigit()));
 
     let diff_compiler = PchManager::cache_key("clang++", "g++ (GCC) 14.2.1", 20, "", false, false);
     let diff_version = PchManager::cache_key("g++", "g++ (GCC) 13.3.0", 20, "", false, false);
@@ -101,11 +105,11 @@ fn cache_key_is_deterministic_and_diverges_across_inputs() {
     assert_ne!(diff_debug, diff_sanitizers);
 }
 
-/// Verifies `PchManager::prepare` builds a GCC `.gch` precompiled header inside an isolated cache root,
-/// reuses it on subsequent calls, passes `g++ -H` (`! .../bits/stdc++.h.gch`), and produces a working binary.
+/// verifies gcc builds and reuses a precompiled header in an isolated cache root.
+/// the test checks the compiler trace and runs the resulting binary.
 #[test]
-fn gcc_pch_builds_reuses_and_passes_header_trace() {
-    if !gcc_has_bits_stdc() {
+fn pch_reuse() {
+    if !supports_bits() {
         return;
     }
 
@@ -189,9 +193,9 @@ fn gcc_pch_builds_reuses_and_passes_header_trace() {
     assert_eq!(String::from_utf8_lossy(&run_output.stdout), "pch-ok\n");
 }
 
-/// Verifies `PchManager::prepare` falls back gracefully by returning `None` when the compiler fails.
+/// verifies `PchManager::prepare` falls back gracefully by returning `None` when the compiler fails.
 #[test]
-fn pch_prepare_falls_back_cleanly_on_missing_compiler() {
+fn pch_fallback() {
     let workspace = TempWorkspace::new("argo_pch_fallback");
     let cache_root = workspace.path.join("cache");
     let source = workspace.path.join("main.cpp");
@@ -206,10 +210,10 @@ fn pch_prepare_falls_back_cleanly_on_missing_compiler() {
     assert_eq!(PchManager::prepare(&args, false, Some(&cache_root)), None);
 }
 
-/// Verifies `CompDb::generate` skips `.git`, `.argo`, and `target`, discovers nested `.cpp` files,
-/// and writes valid JSON round-tripping to `Vec<CompileCommandEntry>` with `-std=c++20` and `-DLOCAL`.
+/// verifies compilation database generation skips ignored directories and finds nested sources.
+/// the generated json must round-trip entries with configured compiler flags.
 #[test]
-fn compdb_generate_skips_ignored_dirs_and_round_trips_json() {
+fn compdb_roundtrip() {
     let workspace = TempWorkspace::new("argo_compdb");
     let root = &workspace.path;
 

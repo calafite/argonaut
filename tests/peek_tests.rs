@@ -1,3 +1,7 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
 mod common;
 
 use argonaut::config::settings::Configuration;
@@ -7,7 +11,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-/// Checks whether an external CLI executable is available on `PATH`.
+/// checks whether an external CLI executable is available on `PATH`.
 fn has_tool(name: &str, flag: &str) -> bool {
     match Command::new(name).arg(flag).output() {
         Ok(output) => output.status.success(),
@@ -15,8 +19,8 @@ fn has_tool(name: &str, flag: &str) -> bool {
     }
 }
 
-/// Recursively counts files with a `.s` extension inside `dir`.
-fn count_assembly_files(dir: &Path) -> usize {
+/// recursively counts files with a `.s` extension inside `dir`.
+fn count_asm(dir: &Path) -> usize {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) => return 0,
@@ -25,7 +29,7 @@ fn count_assembly_files(dir: &Path) -> usize {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            total += count_assembly_files(&path);
+            total += count_asm(&path);
         } else if path.extension().is_some_and(|ext| ext == "s") {
             total += 1;
         }
@@ -33,9 +37,9 @@ fn count_assembly_files(dir: &Path) -> usize {
     total
 }
 
-/// Verifies `Compiler::clean_asm` strips metadata directives while preserving instructions, labels, and data.
+/// verifies `Compiler::clean_asm` strips metadata directives while preserving instructions, labels, and data.
 #[test]
-fn clean_assembly_strips_metadata_and_collapses_blank_lines() {
+fn clean_assembly() {
     let raw = concat!(
         "\t.file\t\"solution.cpp\"\n",
         "\t.loc 1 12 0\n",
@@ -83,9 +87,9 @@ fn clean_assembly_strips_metadata_and_collapses_blank_lines() {
     assert!(cleaned.contains("\tret"));
 }
 
-/// Verifies `Compiler::clean_asm` returns an empty string when given only metadata or whitespace.
+/// verifies `Compiler::clean_asm` returns an empty string when given only metadata or whitespace.
 #[test]
-fn clean_assembly_handles_empty_and_metadata_only_inputs() {
+fn clean_empty() {
     assert_eq!(Compiler::clean_asm(""), "");
     assert_eq!(
         Compiler::clean_asm("\t.cfi_startproc\n\t.cfi_endproc\n\t.ident\t\"gcc\"\n"),
@@ -93,9 +97,9 @@ fn clean_assembly_handles_empty_and_metadata_only_inputs() {
     );
 }
 
-/// Verifies `Compiler::diff_asm` and `Compiler::diff_fallback` handle identical and modified inputs.
+/// verifies `Compiler::diff_asm` and `Compiler::diff_fallback` handle identical and modified inputs.
 #[test]
-fn diff_assembly_handles_identical_and_modified_inputs() {
+fn diff_assembly() {
     let identical = "main:\n\tmovl\t$0, %eax\n\tret\n";
     assert_eq!(
         Compiler::diff_asm(identical, identical, "default", "o3"),
@@ -126,9 +130,9 @@ fn diff_assembly_handles_identical_and_modified_inputs() {
     assert!(fallback_diff.contains("+\taddl\t$1, %eax"));
 }
 
-/// Verifies pure-Rust LCS diff fallback handles pure insertions at the beginning of empty input and multi-hunk diffs.
+/// verifies pure-Rust LCS diff fallback handles pure insertions at the beginning of empty input and multi-hunk diffs.
 #[test]
-fn diff_assembly_fallback_handles_empty_left_and_multiple_hunks() {
+fn diff_hunks() {
     let inserted = Compiler::diff_fallback("", "alpha\nbeta\n", "empty", "new");
     assert!(inserted.contains("--- empty"));
     assert!(inserted.contains("+++ new"));
@@ -146,9 +150,9 @@ fn diff_assembly_fallback_handles_empty_left_and_multiple_hunks() {
     assert!(multi.contains("+X11"));
 }
 
-/// Verifies `Compiler::peek_with` with `--clean` and `--demangle` strips CFI directives and demangles symbols.
+/// verifies `Compiler::peek_with` with `--clean` and `--demangle` strips cfi directives and demangles symbols.
 #[test]
-fn execute_peek_with_options_clean_and_demangle_integration() {
+fn peek_clean() {
     if !has_tool("g++", "--version") {
         return;
     }
@@ -190,9 +194,9 @@ fn execute_peek_with_options_clean_and_demangle_integration() {
     }
 }
 
-/// Verifies `Compiler::peek_with` with `--compare o3` diffs modes without leaving `.s` files in workspace.
+/// verifies `Compiler::peek_with` with `--compare o3` diffs modes without leaving `.s` files in workspace.
 #[test]
-fn execute_peek_with_options_compare_o3_leaves_no_stray_assembly_files() {
+fn peek_compare() {
     if !has_tool("g++", "--version") {
         return;
     }
@@ -228,7 +232,7 @@ fn execute_peek_with_options_compare_o3_leaves_no_stray_assembly_files() {
     Compiler::peek_with(&source, options, &config).expect("compare peek mode should succeed");
 
     assert_eq!(
-        count_assembly_files(&workspace.path),
+        count_asm(&workspace.path),
         0,
         "compare mode must not leave any .s files in the workspace"
     );
