@@ -1,4 +1,8 @@
-//! Target architecture probing, RISC-V cross-compiler selection, and sanitizer detection.
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
+//! target architecture detection and cross-compiler selection.
 
 use super::Compiler;
 use crate::utils::process::ProcessUtil;
@@ -10,11 +14,11 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
-/// Per-compiler cache storing whether `-fsanitize=address,undefined` is supported.
+/// per-compiler cache storing whether `-fsanitize=address,undefined` is supported.
 static HAS_SANITIZERS: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
 
 impl Compiler {
-    /// Compiler arguments used to probe whether ASan/UBSan are supported.
+    /// compiler arguments used to probe whether ASan/UBSan are supported.
     const PROBE_FLAGS: [&str; 6] = [
         "-fsanitize=address,undefined",
         "-x",
@@ -24,7 +28,7 @@ impl Compiler {
         "/dev/null",
     ];
 
-    /// Queries `<compiler_cmd> -dumpmachine` and extracts the leading architecture component.
+    /// queries `<compiler_cmd> -dumpmachine` and extracts the leading architecture component.
     pub fn target_arch(compiler_cmd: &str) -> Result<String> {
         let mut command = Self::compiler_cmd(compiler_cmd)?;
         command.arg("-dumpmachine");
@@ -47,7 +51,7 @@ impl Compiler {
         Ok(arch.to_string())
     }
 
-    /// Normalizes a target triple architecture name for display.
+    /// normalizes a target triple architecture name for display.
     pub fn format_arch(arch: &str) -> String {
         match arch.to_lowercase().as_str() {
             "x86_64" | "amd64" => "x86_64".to_string(),
@@ -61,7 +65,7 @@ impl Compiler {
         }
     }
 
-    /// Ranks a candidate RISC-V C++ compiler binary name, preferring 64-bit Linux/glibc toolchains.
+    /// ranks a candidate RISC-V C++ compiler binary name, preferring 64-bit Linux/glibc toolchains.
     pub fn rank_riscv(name: &str) -> Option<u8> {
         let is_cpp = name.ends_with("-g++") || name.ends_with("-c++");
         if !is_cpp {
@@ -78,7 +82,7 @@ impl Compiler {
         }
     }
 
-    /// Selects the highest-ranked executable RISC-V C++ compiler across `search_dirs`.
+    /// selects the highest-ranked executable RISC-V C++ compiler across `search_dirs`.
     fn select_riscv(base_cmd: &str, search_dirs: impl Iterator<Item = PathBuf>) -> String {
         if base_cmd.contains("clang") {
             return format!("{} --target=riscv64", base_cmd);
@@ -116,7 +120,7 @@ impl Compiler {
         }
     }
 
-    /// Resolves a RISC-V C++ cross-compiler command for `base_cmd` from `PATH`.
+    /// resolves a RISC-V C++ cross-compiler command for `base_cmd` from `PATH`.
     pub fn cross_compiler(base_cmd: &str) -> String {
         if base_cmd.contains("clang") {
             return format!("{} --target=riscv64", base_cmd);
@@ -128,7 +132,7 @@ impl Compiler {
         }
     }
 
-    /// Probes and caches per-compiler support for address and undefined-behavior sanitizers.
+    /// probes and caches per-compiler support for address and undefined-behavior sanitizers.
     pub(crate) fn has_sanitizers(compiler_cmd: &str) -> bool {
         let cache = HAS_SANITIZERS.get_or_init(|| Mutex::new(HashMap::new()));
 
@@ -152,8 +156,8 @@ impl Compiler {
         supported
     }
 
-    /// Spawns [`Self::sanitizer_probe`], feeds a minimal `main` translation unit on stdin, and
-    /// returns whether compiling and linking with sanitizers succeeds.
+    /// runs a minimal sanitizer-enabled translation unit through the compiler.
+    /// setup, spawn, input, and compilation failures all report unsupported status.
     fn run_probe(compiler_cmd: &str) -> bool {
         let mut command = match Self::sanitizer_probe(compiler_cmd) {
             Ok(command) => command,
@@ -180,7 +184,7 @@ impl Compiler {
         }
     }
 
-    /// Builds a probe command testing whether `compiler_cmd` supports `-fsanitize=address,undefined`.
+    /// builds a probe command testing whether `compiler_cmd` supports `-fsanitize=address,undefined`.
     fn sanitizer_probe(compiler_cmd: &str) -> Result<Command> {
         let mut command = Self::compiler_cmd(compiler_cmd)?;
         command.args(Self::PROBE_FLAGS);
@@ -197,7 +201,7 @@ mod tests {
     use crate::utils::temp::TempDir;
     use std::path::Path;
 
-    /// Creates a file inside `dir` and marks it executable on Unix when `exec` is true.
+    /// creates a file inside `dir` and marks it executable on Unix when `exec` is true.
     fn create_tool(dir: &Path, name: &str, exec: bool) -> PathBuf {
         let path = dir.join(name);
         fs::write(&path, "#!/bin/sh\n").expect("failed to write dummy tool");
@@ -211,7 +215,7 @@ mod tests {
         path
     }
 
-    /// Verifies per-compiler sanitizer caching isolates failures for bogus commands from real compilers.
+    /// verifies per-compiler sanitizer caching isolates failures for bogus commands from real compilers.
     #[test]
     fn sanitizer_cache() {
         assert!(!Compiler::has_sanitizers(
@@ -222,7 +226,7 @@ mod tests {
         ));
     }
 
-    /// Verifies `rank_riscv` scores 64-bit/32-bit Linux/glibc and bare-metal targets accurately.
+    /// verifies `rank_riscv` scores 64-bit/32-bit Linux/glibc and bare-metal targets accurately.
     #[test]
     fn rank_targets() {
         assert_eq!(Compiler::rank_riscv("riscv64-linux-gnu-g++"), Some(3));
@@ -237,7 +241,7 @@ mod tests {
         assert_eq!(Compiler::rank_riscv("x86_64-linux-gnu-g++"), None);
     }
 
-    /// Verifies cross-compiler selection checks executable permissions, honors ranking, preserves ties, and falls back.
+    /// verifies cross-compiler selection checks executable permissions, honors ranking, preserves ties, and falls back.
     #[test]
     fn select_toolchain() {
         let workspace = TempDir::create("cross_compiler").expect("create temp workspace");

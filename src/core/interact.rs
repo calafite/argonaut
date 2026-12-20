@@ -1,3 +1,7 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
 use crate::config::settings::Configuration;
 use crate::core::compiler::Compiler;
 use crate::core::runner::{Runner, RunnerFlags};
@@ -11,74 +15,74 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Configuration parameters governing an interactive solution-vs-judge session.
+/// configuration parameters governing an interactive solution-vs-judge session.
 #[derive(Debug, Clone)]
 pub struct InteractConfig {
-    /// Path to the candidate solution source (`.cpp`/`.s`/`.asm`) or compiled binary.
+    /// path to the candidate solution source (`.cpp`/`.s`/`.asm`) or compiled binary.
     pub solution: PathBuf,
-    /// Path to the interactor judge source (`.cpp`/`.s`/`.asm`) or compiled binary.
+    /// path to the interactor judge source (`.cpp`/`.s`/`.asm`) or compiled binary.
     pub interactor: PathBuf,
-    /// Maximum wall-clock duration in milliseconds before terminating both processes.
+    /// maximum wall-clock duration in milliseconds before terminating both processes.
     pub time_limit_ms: u64,
-    /// Optional memory limit in megabytes enforced on the candidate solution.
+    /// optional memory limit in megabytes enforced on the candidate solution.
     pub memory_limit_mb: Option<usize>,
-    /// Whether to suppress live `>` / `<` transcript output during interaction.
+    /// whether to suppress live `>` / `<` transcript output during interaction.
     pub quiet: bool,
-    /// Additional command-line arguments forwarded to the interactor process.
+    /// additional command-line arguments forwarded to the interactor process.
     pub interactor_args: Vec<String>,
 }
 
-/// Identifies which process emitted a line in an interactive communication transcript.
+/// identifies which process emitted a line in an interactive communication transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptSide {
-    /// Output line written by the candidate solution and forwarded to the judge.
+    /// output line written by the candidate solution and forwarded to the judge.
     Solution,
-    /// Output line written by the interactor judge and forwarded to the solution.
+    /// output line written by the interactor judge and forwarded to the solution.
     Judge,
 }
 
-/// Single line exchanged between the candidate solution and the interactor judge.
+/// single line exchanged between the candidate solution and the interactor judge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptLine {
-    /// Process that emitted this line.
+    /// process that emitted this line.
     pub side: TranscriptSide,
-    /// Line payload with trailing `\r` and `\n` stripped.
+    /// line payload with trailing `\r` and `\n` stripped.
     pub text: String,
 }
 
-/// Final verdict classifying an interactive session.
+/// final verdict classifying an interactive session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractVerdict {
-    /// Both solution and interactor exited cleanly within the time limit.
+    /// both solution and interactor exited cleanly within the time limit.
     Accepted,
-    /// Solution exited cleanly, but the interactor exited with a non-zero status.
+    /// solution exited cleanly, but the interactor exited with a non-zero status.
     WrongAnswer,
-    /// Interaction exceeded `time_limit_ms` and both processes were killed.
+    /// interaction exceeded `time_limit_ms` and both processes were killed.
     TimeLimitExceeded,
-    /// Solution exited with a non-zero status or fatal signal before timeout.
+    /// solution exited with a non-zero status or fatal signal before timeout.
     RuntimeError,
 }
 
-/// Complete execution report returned by [`Interactor::run_interact`].
+/// complete execution report returned by [`Interactor::run_interact`].
 #[derive(Debug, Clone)]
 pub struct InteractOutcome {
-    /// Classified interactive verdict.
+    /// classified interactive verdict.
     pub verdict: InteractVerdict,
-    /// Total wall-clock elapsed time of the interactive session in milliseconds.
+    /// total wall-clock elapsed time of the interactive session in milliseconds.
     pub elapsed_ms: f64,
-    /// Chronological transcript of lines exchanged between solution and judge.
+    /// chronological transcript of lines exchanged between solution and judge.
     pub transcript: Vec<TranscriptLine>,
-    /// Captured standard error output from the candidate solution.
+    /// captured standard error output from the candidate solution.
     pub solution_stderr: String,
-    /// Captured standard error output from the interactor judge.
+    /// captured standard error output from the interactor judge.
     pub judge_stderr: String,
 }
 
-/// Interactive judge runner connecting solution and interactor processes over bidirectional pipes.
+/// interactive judge runner connecting solution and interactor processes over bidirectional pipes.
 pub struct Interactor;
 
 impl Interactor {
-    /// Prepares binaries, runs the sandboxed solution against the interactor, and returns the outcome.
+    /// prepares binaries, runs the sandboxed solution against the interactor, and returns the outcome.
     pub fn run_interact(
         interact_config: InteractConfig,
         app_config: &Configuration,
@@ -184,7 +188,7 @@ impl Interactor {
         })
     }
 
-    /// Runs [`Self::run_interact`], renders verdict/stderr output, and errors unless accepted.
+    /// runs [`Self::run_interact`], renders verdict/stderr output, and errors unless accepted.
     pub fn execute_interact(
         interact_config: InteractConfig,
         app_config: &Configuration,
@@ -218,7 +222,7 @@ impl Interactor {
         anyhow::bail!("Interactive session failed ({desc})")
     }
 
-    /// Configures the candidate solution `Command` with sandbox, limits, thread envs, and piped stdio.
+    /// configures the candidate solution `Command` with sandbox, limits, thread envs, and piped stdio.
     fn sol_cmd(sol_bin: &Path, mem_mb: Option<usize>) -> Command {
         let is_san = Runner::has_sanitizer(sol_bin);
         let flags = RunnerFlags {
@@ -236,7 +240,7 @@ impl Interactor {
         cmd
     }
 
-    /// Configures the interactor `Command` with optional arguments and piped stdio.
+    /// configures the interactor `Command` with optional arguments and piped stdio.
     fn judge_cmd(judge_bin: &Path, args: &[String]) -> Command {
         let mut cmd = Command::new(judge_bin);
         cmd.args(args)
@@ -246,7 +250,7 @@ impl Interactor {
         cmd
     }
 
-    /// Spawns a thread relaying lines from `reader` to `writer` while recording transcript lines.
+    /// spawns a thread relaying lines from `reader` to `writer` while recording transcript lines.
     fn spawn_relay<R, W>(
         reader: R,
         mut writer: W,
@@ -296,7 +300,7 @@ impl Interactor {
         })
     }
 
-    /// Polls both child processes every 1 ms until both exit or `limit` elapses, killing on timeout.
+    /// polls both child processes every 1 ms until both exit or `limit` elapses, killing on timeout.
     fn wait_both(
         sol: &mut Child,
         judge: &mut Child,
@@ -330,7 +334,7 @@ impl Interactor {
         Ok((final_sol, final_judge, timed_out))
     }
 
-    /// Terminates any child process still running after a timeout and collects its exit status.
+    /// terminates any child process still running after a timeout and collects its exit status.
     fn kill_children(
         sol: &mut Child,
         judge: &mut Child,
@@ -348,7 +352,7 @@ impl Interactor {
         Ok(())
     }
 
-    /// Classifies the final [`InteractVerdict`] from timeout state and process exit statuses.
+    /// classifies the final [`InteractVerdict`] from timeout state and process exit statuses.
     fn classify_verdict(
         timed_out: bool,
         sol_status: ExitStatus,
@@ -365,7 +369,7 @@ impl Interactor {
         }
     }
 
-    /// Maps an [`InteractVerdict`] to its UI badge code and human-readable label.
+    /// maps an [`InteractVerdict`] to its UI badge code and human-readable label.
     fn verdict_badge(verdict: InteractVerdict) -> (&'static str, &'static str) {
         match verdict {
             InteractVerdict::Accepted => ("AC", "Accepted"),
@@ -375,7 +379,7 @@ impl Interactor {
         }
     }
 
-    /// Prints a labeled stderr snippet when `stderr` contains non-whitespace output.
+    /// prints a labeled stderr snippet when `stderr` contains non-whitespace output.
     fn print_stderr(label: &str, stderr: &str) {
         let trimmed = stderr.trim();
         if trimmed.is_empty() {

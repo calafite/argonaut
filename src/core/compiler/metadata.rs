@@ -1,4 +1,8 @@
-//! Build metadata persistence and staleness checks for compiled binaries.
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
+//! build metadata parsing and compiler cache sidecar handling.
 
 use super::{BuildArguments, Compiler};
 use crate::utils::paths::ProjectLayout;
@@ -7,29 +11,29 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-/// Persisted metadata written alongside a compiled `.out` binary in `.argo/<stem>.meta.json`.
+/// persisted metadata written alongside a compiled `.out` binary in `.argo/<stem>.meta.json`.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct BuildMetadata {
-    /// Canonicalized (or fallback raw) path to the compiled source file.
+    /// canonicalized (or fallback raw) path to the compiled source file.
     pub source_path: PathBuf,
-    /// Source file modification timestamp in seconds since `UNIX_EPOCH`.
+    /// source file modification timestamp in seconds since `UNIX_EPOCH`.
     pub source_mtime_secs: u64,
-    /// Compiler command string used to produce the binary.
+    /// compiler command string used to produce the binary.
     pub compiler: String,
     /// C++ standard version (e.g., `20`).
     pub std_version: u32,
-    /// Optimization mode identifier (empty for debug builds).
+    /// optimization mode identifier (empty for debug builds).
     pub mode: String,
-    /// Whether the binary was built in debug mode.
+    /// whether the binary was built in debug mode.
     pub debug: bool,
-    /// Whether sanitizers were enabled for the build.
+    /// whether sanitizers were enabled for the build.
     pub sanitizers: bool,
-    /// Include directories passed via `-I` during compilation.
+    /// include directories passed via `-I` during compilation.
     pub include_dirs: Vec<PathBuf>,
 }
 
 impl Compiler {
-    /// Writes `BuildMetadata` JSON for `args` into `.argo/<stem>.meta.json`.
+    /// writes `BuildMetadata` JSON for `args` into `.argo/<stem>.meta.json`.
     pub fn write_meta(args: &BuildArguments, sanitizers: bool) -> Result<()> {
         let stem = args.file.file_stem().unwrap_or_default().to_string_lossy();
         let layout = ProjectLayout::from_source(&args.file);
@@ -74,7 +78,7 @@ impl Compiler {
         Ok(())
     }
 
-    /// Reads and deserializes `BuildMetadata` associated with `binary`, returning `None` if missing or invalid.
+    /// reads and deserializes `BuildMetadata` associated with `binary`, returning `None` if missing or invalid.
     pub fn read_meta(binary: &Path) -> Option<BuildMetadata> {
         let stem = binary.file_stem()?.to_string_lossy();
         let layout = ProjectLayout::from_binary(binary);
@@ -83,7 +87,7 @@ impl Compiler {
         serde_json::from_str(&contents).ok()
     }
 
-    /// Returns `Some(source_path)` if the source file for `binary` exists and is strictly newer than `binary`.
+    /// returns `Some(source_path)` if the source file for `binary` exists and is strictly newer than `binary`.
     pub fn stale_source(binary: &Path) -> Option<PathBuf> {
         let stem = binary.file_stem()?.to_string_lossy();
         let source_path = match Self::read_meta(binary) {
@@ -114,7 +118,7 @@ mod tests {
     use crate::utils::temp::TempDir;
     use std::time::Duration;
 
-    /// Verifies `write_meta` and `read_meta` round-trip all fields accurately.
+    /// verifies `write_meta` and `read_meta` round-trip all fields accurately.
     #[test]
     fn meta_roundtrip() {
         let workspace = TempDir::create("meta_roundtrip").expect("create temp workspace");
@@ -145,7 +149,7 @@ mod tests {
         assert!(meta.source_mtime_secs > 0);
     }
 
-    /// Verifies `stale_source` detects newer sources, respects fresh binaries, and falls back when metadata is absent.
+    /// verifies `stale_source` detects newer sources, respects fresh binaries, and falls back when metadata is absent.
     #[test]
     fn stale_check() {
         let workspace = TempDir::create("stale_check").expect("create temp workspace");

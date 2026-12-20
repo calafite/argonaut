@@ -1,3 +1,7 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
 use crate::core::compiler::{BuildArguments, Compiler};
 use crate::utils::paths::PathUtilities;
 use crate::utils::temp::TempGuard;
@@ -6,23 +10,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Initial 64-bit FNV-1a offset basis constant.
+/// initial 64-bit FNV-1a offset basis constant.
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 
 /// 64-bit FNV-1a prime multiplier constant.
 const FNV_PRIME: u64 = 0x100000001b3;
 
-/// Wrapper header content precompiled for `<bits/stdc++.h>`.
+/// wrapper header content precompiled for `<bits/stdc++.h>`.
 const WRAPPER_HEADER: &str = "#include <bits/stdc++.h>\n";
 
-/// Monotonic counter used to generate collision-free temporary PCH filenames.
+/// monotonic counter used to generate collision-free temporary pch filenames.
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-/// Service for detecting `<bits/stdc++.h>` usage and managing precompiled header caches.
+/// service for detecting `<bits/stdc++.h>` usage and managing precompiled header caches.
 pub struct PchManager;
 
 impl PchManager {
-    /// Returns `true` if any line in `file` contains an `#include <bits/stdc++.h>` directive.
+    /// returns `true` if any line in `file` contains an `#include <bits/stdc++.h>` directive.
     pub fn uses_bits(file: &Path) -> bool {
         let contents = match fs::read_to_string(file) {
             Ok(contents) => contents,
@@ -32,7 +36,7 @@ impl PchManager {
         contents.lines().any(Self::has_bits)
     }
 
-    /// Executes `<compiler> --version` and returns its trimmed first line, falling back to `compiler_cmd`.
+    /// executes `<compiler> --version` and returns its trimmed first line, falling back to `compiler_cmd`.
     pub fn compiler_ver(compiler_cmd: &str) -> String {
         let mut command = match Compiler::compiler_cmd(compiler_cmd) {
             Ok(command) => command,
@@ -61,7 +65,7 @@ impl PchManager {
         }
     }
 
-    /// Computes a deterministic 64-bit FNV-1a hexadecimal cache key for a compiler and flag configuration.
+    /// computes a deterministic 64-bit FNV-1a hexadecimal cache key for a compiler and flag configuration.
     pub fn cache_key(
         compiler_cmd: &str,
         compiler_ver: &str,
@@ -87,7 +91,7 @@ impl PchManager {
         format!("{hash:016x}")
     }
 
-    /// Ensures a precompiled `<bits/stdc++.h>` artifact exists for `args` and returns compiler flags to use it.
+    /// ensures a precompiled `<bits/stdc++.h>` artifact exists for `args` and returns compiler flags to use it.
     pub fn prepare(
         args: &BuildArguments,
         sanitizers: bool,
@@ -121,7 +125,7 @@ impl PchManager {
         Self::prepare_gcc(args, &dir, &wrapper)
     }
 
-    /// Checks whether a single source line is an `#include <bits/stdc++.h>` preprocessor directive.
+    /// checks whether a single source line is an `#include <bits/stdc++.h>` preprocessor directive.
     fn has_bits(line: &str) -> bool {
         let trimmed = line.trim_start();
         if !trimmed.starts_with('#') {
@@ -137,13 +141,13 @@ impl PchManager {
         after_inc.starts_with("<bits/stdc++.h>")
     }
 
-    /// Feeds `bytes` followed by a field-separator byte into the FNV-1a accumulator `hash`.
+    /// feeds `bytes` followed by a field-separator byte into the FNV-1a accumulator `hash`.
     fn fnv_field(hash: &mut u64, bytes: &[u8]) {
         Self::fnv_bytes(hash, bytes);
         Self::fnv_bytes(hash, &[0xff]);
     }
 
-    /// Updates `hash` with each byte in `bytes` using the 64-bit FNV-1a step.
+    /// updates `hash` with each byte in `bytes` using the 64-bit FNV-1a step.
     fn fnv_bytes(hash: &mut u64, bytes: &[u8]) {
         for &byte in bytes {
             *hash ^= u64::from(byte);
@@ -151,7 +155,7 @@ impl PchManager {
         }
     }
 
-    /// Resolves the PCH cache root from `cache_dir` or the platform user cache directory.
+    /// resolves the pch cache root from `cache_dir` or the platform user cache directory.
     fn cache_root(cache_dir: Option<&Path>) -> Option<PathBuf> {
         match cache_dir {
             Some(path) => Some(path.to_path_buf()),
@@ -159,7 +163,7 @@ impl PchManager {
         }
     }
 
-    /// Ensures `<dir>/argo_bits.hpp` exists with `#include <bits/stdc++.h>\n` and returns its path.
+    /// ensures `<dir>/argo_bits.hpp` exists with `#include <bits/stdc++.h>\n` and returns its path.
     fn wrapper_header(dir: &Path) -> Option<PathBuf> {
         let wrapper = dir.join("argo_bits.hpp");
         if wrapper.is_file() {
@@ -177,7 +181,7 @@ impl PchManager {
         Some(wrapper)
     }
 
-    /// Builds or reuses a Clang `.pch` file under `dir` and returns `-include-pch <path>`.
+    /// builds or reuses a Clang `.pch` file under `dir` and returns `-include-pch <path>`.
     fn prepare_clang(args: &BuildArguments, dir: &Path, wrapper: &Path) -> Option<Vec<String>> {
         let target = dir.join("stdc++.h.pch");
         if !target.is_file() {
@@ -193,7 +197,7 @@ impl PchManager {
         ])
     }
 
-    /// Builds or reuses a GCC `bits/stdc++.h.gch` file under `dir` and returns `-I <dir>`.
+    /// builds or reuses a GCC `bits/stdc++.h.gch` file under `dir` and returns `-I <dir>`.
     fn prepare_gcc(args: &BuildArguments, dir: &Path, wrapper: &Path) -> Option<Vec<String>> {
         let bits_dir = dir.join("bits");
         if let Err(err) = fs::create_dir_all(&bits_dir) {
@@ -215,13 +219,13 @@ impl PchManager {
         Some(vec!["-I".to_string(), dir.to_string_lossy().into_owned()])
     }
 
-    /// Generates a unique temporary file path in `dir` for atomic PCH compilation.
+    /// generates a unique temporary file path in `dir` for atomic pch compilation.
     fn temp_path(dir: &Path, name: &str) -> PathBuf {
         let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         dir.join(format!("{name}.tmp.{}.{seq}", std::process::id()))
     }
 
-    /// Compiles `wrapper` into `tmp` using matching build flags and atomically renames it to `target`.
+    /// compiles `wrapper` into `tmp` using matching build flags and atomically renames it to `target`.
     fn build_pch(args: &BuildArguments, wrapper: &Path, tmp: &Path, target: &Path) -> bool {
         let _guard = TempGuard::new(vec![tmp.to_path_buf()]);
 

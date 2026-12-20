@@ -1,28 +1,33 @@
-/// Saved test case management (`argo case`) for adding, listing, and removing fixtures.
+// author: Walter Linhares
+// created: 2026-06-21
+// modified: 2026-12-19
+//! core operations used by the CLI and library clients.
+
+/// saved test case management (`argo case`) for adding, listing, and removing fixtures.
 pub mod cases;
-/// Cache cleanup service for `.argo` artifacts and test directories.
+/// cache cleanup service for `.argo` artifacts and test directories.
 pub mod clean;
-/// Clang compilation database (`compile_commands.json`) generation service (`argo compdb`).
+/// generates compilation databases for C and C++ analysis tools.
 pub mod compdb;
-/// C++ and assembly compilation, metadata tracking, and cross-compiler resolution.
+/// handles C++ and assembly compilation, metadata tracking, and cross-compiler resolution.
 pub mod compiler;
-/// Toolchain and environment diagnostics service (`argo doctor`).
+/// toolchain and environment diagnostics for `argo doctor`.
 pub mod doctor;
-/// C++ source formatting integration via `clang-format`.
+/// formats C++ source through the configured formatter.
 pub mod formatter;
-/// Interactive solution-vs-judge pipe relay and verdict classification (`argo interact`).
+/// interactive solution-to-judge pipe relay and verdict classification for `argo interact`.
 pub mod interact;
-/// Precompiled header (`<bits/stdc++.h>`) detection, caching, and compilation service.
+/// precompiled header (`<bits/stdc++.h>`) detection, caching, and compilation.
 pub mod pch;
-/// Microarchitectural and hardware performance counter profiling.
+/// hardware performance counter and microarchitectural profiling.
 pub mod profiler;
-/// Sandboxed process execution, timeout enforcement, and crash tracing.
+/// sandboxed process execution, timeout enforcement, and crash tracing.
 pub mod runner;
-/// Linux Seccomp BPF syscall filtering for untrusted executions.
+/// filters system calls with seccomp and BPF on Linux for untrusted executions.
 pub mod sandbox;
-/// Problem workspace scaffolding from templates or Competitive Companion payloads.
+/// problem workspace scaffolding from templates or Competitive Companion payloads.
 pub mod scaffold;
-/// Concurrent differential stress testing against a brute-force reference (`argo stress`).
+/// concurrent differential stress testing against a brute-force reference.
 pub mod stress;
-/// Automated sample test suite execution and verdict classification.
+/// automated sample test execution and verdict classification.
 pub mod tester;

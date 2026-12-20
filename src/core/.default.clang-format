@@ -1,3 +1,6 @@
+# author: Walter Linhares
+# created: 2026-06-23
+# modified: 2026-12-19
 BasedOnStyle: LLVM
 Language: Cpp
 IndentWidth: 4

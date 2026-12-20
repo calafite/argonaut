@@ -1,3 +1,7 @@
+// author: Walter Linhares
+// created: 2026-06-23
+// modified: 2026-12-19
+
 use super::BundleStrategy;
 use crate::bundler::comment::strip_comments;
 use crate::bundler::resolver::{Resolver, parse_include};
@@ -6,25 +10,29 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Bundles C++ source files by topologically inlining `#include` dependencies in DFS post-order
+/// bundles C++ sources by inlining dependencies in depth-first post-order.
 /// while deduplicating visited files and hoisting system headers.
 pub struct TopologicalInliner {
-    /// Canonical paths of headers whose contents have already been emitted.
+    /// canonical paths of headers whose contents have already been emitted.
     emitted: HashSet<PathBuf>,
-    /// Active DFS recursion stack used to detect circular `#include` graphs.
+
+    /// active recursion stack used to detect circular dependencies.
     call_stack: HashSet<PathBuf>,
-    /// Unresolved system or external `#include` targets hoisted to the bundle header.
+
+    /// unresolved system targets collected for the bundle header.
     system_includes: HashSet<String>,
 }
 
+/// supplies an empty starting state for dependency inlining.
 impl Default for TopologicalInliner {
+    /// creates a fresh inliner with no visited headers.
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl TopologicalInliner {
-    /// Creates an empty [`TopologicalInliner`] state.
+    /// creates an empty topological inliner state.
     pub fn new() -> Self {
         Self {
             emitted: HashSet::new(),
@@ -33,13 +41,13 @@ impl TopologicalInliner {
         }
     }
 
-    /// Recursively visits `file`, detects cycles, and appends non-include lines to `output`.
+    /// recursively visits file, detects cycles, and appends non-include lines to output.
     fn dfs(&mut self, file: &Path, resolver: &Resolver, output: &mut String) -> Result<()> {
         let full_path = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-
         if self.emitted.contains(&full_path) {
             return Ok(());
         }
+
         if !self.call_stack.insert(full_path.clone()) {
             bail!(
                 "Circular #include dependency detected involving: {}",
@@ -48,19 +56,19 @@ impl TopologicalInliner {
         }
 
         let read_err = || format!("Failed to read source: {}", full_path.display());
-        let raw_content = fs::read_to_string(&full_path).with_context(read_err)?;
-        let clean_content = strip_comments(&raw_content);
 
+        let raw_content = fs::read_to_string(&full_path).with_context(read_err)?;
+
+        let clean_content = strip_comments(&raw_content);
         for (raw_line, clean_line) in raw_content.lines().zip(clean_content.lines()) {
             self.process_line(raw_line, clean_line, &full_path, resolver, output)?;
         }
-
         self.call_stack.remove(&full_path);
         self.emitted.insert(full_path);
         Ok(())
     }
 
-    /// Processes a single line, recursively inlining resolved headers or recording system includes.
+    /// processes a single line, recursively inlining resolved headers or recording system includes.
     fn process_line(
         &mut self,
         raw_line: &str,
@@ -70,7 +78,6 @@ impl TopologicalInliner {
         output: &mut String,
     ) -> Result<()> {
         let trimmed = clean_line.trim();
-
         if trimmed.starts_with("#pragma once") {
             return Ok(());
         }
@@ -82,6 +89,7 @@ impl TopologicalInliner {
                 let formatted = Self::format_include(&include.path, include.is_quote);
                 self.system_includes.insert(formatted);
             }
+
             return Ok(());
         }
 
@@ -90,7 +98,7 @@ impl TopologicalInliner {
         Ok(())
     }
 
-    /// Formats an unresolved include target back into `"..."` or `<...>` syntax.
+    /// restores the delimiter style around an unresolved include target.
     fn format_include(path: &str, is_quote: bool) -> String {
         if is_quote {
             format!("\"{path}\"")
@@ -101,7 +109,7 @@ impl TopologicalInliner {
 }
 
 impl BundleStrategy for TopologicalInliner {
-    /// Inlines all local headers reachable from `entry` and emits hoisted system headers first.
+    /// inlines all local headers reachable from entry and emits hoisted system headers first.
     fn bundle(&mut self, entry: &Path, resolver: &Resolver) -> Result<String> {
         let mut body = String::new();
         self.dfs(entry, resolver, &mut body)?;
@@ -116,13 +124,11 @@ impl BundleStrategy for TopologicalInliner {
         bundle_text.push_str(
             "// ====================================================================\n\n",
         );
-
         for header in system_list {
             bundle_text.push_str(&format!("#include {}\n", header));
         }
         bundle_text.push('\n');
         bundle_text.push_str(&body);
-
         Ok(bundle_text
             .replace("\n\n\n\n", "\n\n")
             .replace("\n\n\n", "\n\n"))
