@@ -6,10 +6,13 @@
 
 use super::BundleUtilities;
 use super::CodeBlock;
-use super::ast::{ArityRange, BlockKind};
-use super::scope::{BlockRefs, ScopedRef};
+use super::ast::{ArityRange, BlockKind, UsingKind};
+use super::scope::{BlockRefs, ScopeWalker, ScopedRef};
+use crate::bundler::comment::strip_comments;
+use crate::bundler::lexer::LexUtil;
 use crate::bundler::options::ShakeOptions;
 use std::collections::{HashMap, HashSet, VecDeque};
+use tree_sitter::{Node, Parser};
 
 /// operators implicitly invoked by standard library algorithms, containers, and streams.
 const STL_OPS: &[&str] = &["<", "==", "!=", "<=>", "<<", ">>", "()"];
@@ -66,8 +69,12 @@ pub(super) struct SemanticResolver;
 impl SemanticResolver {
     /// resolves reachable blocks, surviving class members, and macro seeds starting from
     /// entry roots and unconditional header directives.
-    pub(super) fn resolve(blocks: &[CodeBlock], options: ShakeOptions) -> ResolveResult {
-        let mut state = ResolverState::build(blocks, options);
+    pub(super) fn resolve(
+        blocks: &[CodeBlock],
+        options: ShakeOptions,
+        entry_body: Option<&str>,
+    ) -> ResolveResult {
+        let mut state = ResolverState::build(blocks, options, entry_body);
         state.run();
         state.finish()
     }
@@ -153,11 +160,26 @@ struct ResolverState<'a> {
 
     /// non-macro blocks considered unconditionally alive or already seeded.
     seeded_classes: Vec<usize>,
+
+    /// `#define` macro names mapped to block indices eligible for feedback shaking.
+    macro_map: HashMap<String, Vec<usize>>,
+
+    /// accumulated identifier tokens from live blocks, kept members, and expanded macros.
+    macro_seeds: HashSet<String>,
+
+    /// `#define` block indices already activated and parsed into reachability.
+    kept_macros: HashSet<usize>,
+
+    /// `using ns::sym;` targets declared inside live header `#define` macro bodies.
+    macro_aliases: HashMap<String, Vec<ScopedRef>>,
+
+    /// lazily initialized Tree-sitter C++ parser for live macro replacement bodies.
+    cpp_parser: Option<Parser>,
 }
 
 impl<'a> ResolverState<'a> {
     /// indexes all blocks by namespace, inline visibility, aliases, arity, and class ownership.
-    fn build(blocks: &'a [CodeBlock], options: ShakeOptions) -> Self {
+    fn build(blocks: &'a [CodeBlock], options: ShakeOptions, entry_body: Option<&str>) -> Self {
         let mut type_map: HashMap<(Vec<String>, String), Vec<usize>> = HashMap::new();
         let mut local_ns: HashSet<Vec<String>> = HashSet::new();
 
@@ -200,11 +222,17 @@ impl<'a> ResolverState<'a> {
         let mut free_ops = Vec::new();
         let mut spec_blocks = Vec::new();
         let mut dir_blocks = Vec::new();
+        let mut macro_map: HashMap<String, Vec<usize>> = HashMap::new();
 
         for (idx, block) in blocks.iter().enumerate() {
             let ns_list = Self::ns_variants(&block.namespaces, &block.inline_mask);
             match &block.kind {
-                BlockKind::MacroDef { .. } | BlockKind::MacroUndef { .. } => {}
+                BlockKind::MacroDef { name } => {
+                    if !(block.is_entry && options.keep_entry) {
+                        macro_map.entry(name.clone()).or_default().push(idx);
+                    }
+                }
+                BlockKind::MacroUndef { .. } => {}
                 BlockKind::Directive => {}
                 BlockKind::UsingDir { namespace } => {
                     for ns_path in &ns_list {
@@ -342,6 +370,11 @@ impl<'a> ResolverState<'a> {
             }
         }
 
+        let mut macro_seeds = HashSet::new();
+        if let Some(body) = entry_body {
+            BundleUtilities::extract_idents(body, &mut macro_seeds);
+        }
+
         Self {
             blocks,
             options,
@@ -366,6 +399,11 @@ impl<'a> ResolverState<'a> {
             class_refs: HashMap::new(),
             live_ops: HashSet::new(),
             seeded_classes: Vec::new(),
+            macro_map,
+            macro_seeds,
+            kept_macros: HashSet::new(),
+            macro_aliases: HashMap::new(),
+            cpp_parser: None,
         }
     }
 
@@ -461,6 +499,9 @@ impl<'a> ResolverState<'a> {
             if self.expand_specs() {
                 changed = true;
             }
+            if self.expand_macros() {
+                changed = true;
+            }
 
             if !changed && self.pending_refs.is_empty() {
                 break;
@@ -476,6 +517,7 @@ impl<'a> ResolverState<'a> {
         if !is_new || !self.ingested_blocks.insert(idx) {
             return;
         }
+        self.seed_block(idx);
         let block = &self.blocks[idx];
         match &block.kind {
             BlockKind::Operator { body_refs, .. } => {
@@ -497,8 +539,202 @@ impl<'a> ResolverState<'a> {
         }
     }
 
+    /// extracts identifier seeds from a newly live block (excluding unkept class members).
+    fn seed_block(&mut self, idx: usize) {
+        let block = &self.blocks[idx];
+        if block.members.is_empty() {
+            Self::collect_seeds(&block.refs, &mut self.macro_seeds);
+            if let BlockKind::Operator { body_refs, .. } = &block.kind {
+                Self::collect_seeds(body_refs, &mut self.macro_seeds);
+            }
+            BundleUtilities::extract_idents(&block.raw_text, &mut self.macro_seeds);
+        } else {
+            Self::collect_seeds(&block.refs, &mut self.macro_seeds);
+            if let Some(brace_pos) = block.raw_text.find('{') {
+                BundleUtilities::extract_idents(
+                    &block.raw_text[..brace_pos],
+                    &mut self.macro_seeds,
+                );
+            }
+        }
+    }
+
+    /// activates referenced or reserved `#define` macros and feeds parsed body refs and
+    /// `using` directives/declarations back into reachability.
+    fn expand_macros(&mut self) -> bool {
+        let mut candidates = Vec::new();
+        for (idx, block) in self.blocks.iter().enumerate() {
+            if block.is_entry && self.options.keep_entry {
+                continue;
+            }
+            if matches!(block.kind, BlockKind::MacroDef { .. })
+                && block.is_root
+                && !self.kept_macros.contains(&idx)
+            {
+                candidates.push(idx);
+            }
+        }
+
+        let seed_names: Vec<String> = self.macro_seeds.iter().cloned().collect();
+        for name in seed_names {
+            if let Some(indices) = self.macro_map.get(&name) {
+                for &idx in indices {
+                    if !self.kept_macros.contains(&idx) {
+                        candidates.push(idx);
+                    }
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return false;
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+
+        let mut changed = false;
+        for macro_idx in candidates {
+            if !self.kept_macros.insert(macro_idx) {
+                continue;
+            }
+            changed = true;
+            let macro_name = match &self.blocks[macro_idx].kind {
+                BlockKind::MacroDef { name } => name.clone(),
+                _ => continue,
+            };
+            let raw_text = self.blocks[macro_idx].raw_text.clone();
+            let (param_set, body_text) = match Self::split_macro(&raw_text) {
+                Some(parsed) => parsed,
+                None => continue,
+            };
+
+            let mut raw_idents = HashSet::new();
+            BundleUtilities::extract_idents(&body_text, &mut raw_idents);
+            for ident in raw_idents {
+                if !param_set.contains(&ident) && ident != macro_name {
+                    self.macro_seeds.insert(ident);
+                }
+            }
+
+            if body_text.trim().is_empty() {
+                continue;
+            }
+
+            if self.cpp_parser.is_none() {
+                let mut parser = Parser::new();
+                if parser
+                    .set_language(&tree_sitter_cpp::LANGUAGE.into())
+                    .is_ok()
+                {
+                    self.cpp_parser = Some(parser);
+                }
+            }
+            let parser = match self.cpp_parser.as_mut() {
+                Some(parser) => parser,
+                None => continue,
+            };
+
+            let body_bytes = body_text.as_bytes();
+            let tree = match parser.parse(body_bytes, None) {
+                Some(tree) => tree,
+                None => continue,
+            };
+
+            let root = tree.root_node();
+            let mut body_refs = ScopeWalker::collect_body(root, body_bytes);
+            body_refs.value_refs.retain(|val_ref| {
+                !(val_ref.target.path.is_empty()
+                    && !val_ref.target.rooted
+                    && (param_set.contains(&val_ref.target.name)
+                        || val_ref.target.name == macro_name))
+            });
+            body_refs.type_refs.retain(|type_ref| {
+                !(type_ref.path.is_empty()
+                    && !type_ref.rooted
+                    && (param_set.contains(&type_ref.name) || type_ref.name == macro_name))
+            });
+
+            self.collect_usings(root, body_bytes, macro_idx);
+            Self::collect_seeds(&body_refs, &mut self.macro_seeds);
+            self.pending_refs.push_back((macro_idx, body_refs));
+        }
+
+        changed
+    }
+
+    /// extracts parameter names and joined replacement body text from a `#define` directive.
+    fn split_macro(raw_text: &str) -> Option<(HashSet<String>, String)> {
+        let joined = raw_text.replace("\\\r\n", "").replace("\\\n", "");
+        let clean = strip_comments(&joined);
+        let trimmed = clean.trim_start();
+        let after_hash = trimmed.strip_prefix('#')?.trim_start_matches([' ', '\t']);
+        let after_kw = after_hash
+            .strip_prefix("define")?
+            .trim_start_matches([' ', '\t']);
+        let name_len = after_kw
+            .find(|character: char| !LexUtil::is_ident(character))
+            .unwrap_or(after_kw.len());
+        if name_len == 0 {
+            return None;
+        }
+        let after_name = &after_kw[name_len..];
+        if !after_name.starts_with('(') {
+            return Some((HashSet::new(), after_name.trim().to_string()));
+        }
+
+        let param_rest = &after_name[1..];
+        let close_pos = param_rest.find(')')?;
+        let param_slice = &param_rest[..close_pos];
+        let body_slice = param_rest[close_pos + 1..].trim().to_string();
+
+        let mut params = HashSet::new();
+        if param_slice.contains("...") {
+            params.insert(String::from("__VA_ARGS__"));
+        }
+        let mut current = String::new();
+        for character in param_slice.chars() {
+            if LexUtil::is_ident(character) {
+                current.push(character);
+            } else if !current.is_empty() {
+                params.insert(current.clone());
+                current.clear();
+            }
+        }
+        if !current.is_empty() {
+            params.insert(current);
+        }
+        Some((params, body_slice))
+    }
+
+    /// extracts `using namespace` directives and `using` declarations from a parsed macro body.
+    fn collect_usings(&mut self, node: Node, body_bytes: &[u8], macro_idx: usize) {
+        if node.kind() == "using_declaration" {
+            if let Some(using_kind) = BundleUtilities::parse_using(node, body_bytes) {
+                match using_kind {
+                    UsingKind::Directive { namespace } => {
+                        self.using_dirs.push((Vec::new(), namespace, macro_idx));
+                    }
+                    UsingKind::Declaration { alias, target } => {
+                        self.macro_aliases.entry(alias).or_default().push(target);
+                    }
+                }
+            }
+            return;
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if !matches!(
+                child.kind(),
+                "compound_statement" | "field_declaration_list"
+            ) {
+                self.collect_usings(child, body_bytes, macro_idx);
+            }
+        }
+    }
+
     /// processes a `BlockRefs` bundle originating at `src_idx` across all four channels.
     fn ingest_refs(&mut self, src_idx: usize, refs: &BlockRefs) {
+        Self::collect_seeds(refs, &mut self.macro_seeds);
         for op in &refs.operator_tokens {
             self.live_ops.insert(op.clone());
         }
@@ -562,6 +798,16 @@ impl<'a> ResolverState<'a> {
             }
         }
         self.activate_paths(&paths, &target.name, arity, is_type);
+        if let Some(alias_targets) = self.macro_aliases.get(&target.name).cloned() {
+            for alias_target in alias_targets {
+                let self_ref = alias_target.path.is_empty()
+                    && !alias_target.rooted
+                    && alias_target.name == target.name;
+                if !self_ref {
+                    self.resolve_scoped(src_idx, &alias_target, arity, is_type);
+                }
+            }
+        }
     }
 
     /// expands any namespace alias matching `path[0]` visible at `prefix` and marks the alias
@@ -728,6 +974,20 @@ impl<'a> ResolverState<'a> {
                     .insert(m_idx);
                 let sig_refs = self.blocks[class_idx].members[m_idx].refs.clone();
                 let body_refs = self.blocks[class_idx].members[m_idx].body_refs.clone();
+                Self::collect_seeds(&body_refs, &mut self.macro_seeds);
+                let rel_start = self.blocks[class_idx].members[m_idx]
+                    .start
+                    .saturating_sub(self.blocks[class_idx].block_start);
+                let rel_end = self.blocks[class_idx].members[m_idx]
+                    .end
+                    .saturating_sub(self.blocks[class_idx].block_start)
+                    .min(self.blocks[class_idx].raw_text.len());
+                if rel_start <= rel_end {
+                    BundleUtilities::extract_idents(
+                        &self.blocks[class_idx].raw_text[rel_start..rel_end],
+                        &mut self.macro_seeds,
+                    );
+                }
                 self.record_classrefs(class_idx, &sig_refs);
                 self.record_classrefs(class_idx, &body_refs);
                 self.pending_refs.push_back((class_idx, sig_refs));
@@ -749,6 +1009,7 @@ impl<'a> ResolverState<'a> {
                     self.kept_out.insert(block_idx);
                     self.live_blocks.insert(block_idx);
                     self.ingested_blocks.insert(block_idx);
+                    self.seed_block(block_idx);
                     self.record_classrefs(class_idx, &body_refs);
                     self.pending_refs.push_back((block_idx, body_refs));
                 }
@@ -1111,7 +1372,7 @@ impl<'a> ResolverState<'a> {
     /// collects `macro_seeds` from all surviving blocks and kept class members and builds the
     /// final `ResolveResult`.
     fn finish(self) -> ResolveResult {
-        let mut macro_seeds = HashSet::new();
+        let mut macro_seeds = self.macro_seeds;
         for &idx in &self.live_blocks {
             let block = &self.blocks[idx];
             if block.members.is_empty() {

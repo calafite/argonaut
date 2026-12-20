@@ -1102,3 +1102,326 @@ fn clang_missing_fallback() {
     assert!(auto_bundle.contains("keep_me"));
     assert!(!auto_bundle.contains("drop_me"));
 }
+
+/// verifies nested type aliases (`iterator`, `value_type`) inside unrelated dead classes are not
+/// indexed globally and `std::vector<int>::iterator` never resurrects dead containers under Clang.
+#[test]
+fn clang_nested_isolation() {
+    if !has_clang() {
+        return;
+    }
+
+    let workspace = TempWorkspace::new("argo_clang_nested");
+    let inc = workspace.path.join("inc");
+    fs::create_dir_all(&inc).unwrap();
+
+    fs::write(
+        inc.join("containers.hpp"),
+        concat!(
+            "namespace lib {\n",
+            "template <typename Type>\n",
+            "class LiveVec {\n",
+            "public:\n",
+            "    using iterator = Type*;\n",
+            "    using value_type = Type;\n",
+            "    Type data[4]{};\n",
+            "    iterator begin() { return data; }\n",
+            "};\n",
+            "template <typename Type>\n",
+            "class DeadList {\n",
+            "public:\n",
+            "    using iterator = Type*;\n",
+            "    using value_type = Type;\n",
+            "    struct Entry { Type item; };\n",
+            "    int dead_marker = 99999;\n",
+            "};\n",
+            "struct DeadMap {\n",
+            "    using iterator = int*;\n",
+            "    using value_type = int;\n",
+            "    int map_marker = 88888;\n",
+            "};\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let main_cpp = workspace.path.join("main.cpp");
+    fs::write(
+        &main_cpp,
+        concat!(
+            "#include <iostream>\n",
+            "#include <vector>\n",
+            "#include \"containers.hpp\"\n",
+            "int main() {\n",
+            "    std::vector<int> std_vec{5, 6};\n",
+            "    std::vector<int>::iterator std_it = std_vec.begin();\n",
+            "    lib::LiveVec<int> vec_obj;\n",
+            "    lib::LiveVec<int>::iterator live_it = vec_obj.begin();\n",
+            "    *live_it = *std_it;\n",
+            "    std::cout << vec_obj.data[0] << '\\n';\n",
+            "    return 0;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let bundled = bundle_semantic(
+        &inc,
+        &main_cpp,
+        BundleOptions {
+            strategy: BundleStrategyKind::Clang,
+            ..BundleOptions::default()
+        },
+    );
+
+    assert!(bundled.contains("class LiveVec"));
+    assert!(!bundled.contains("DeadList"));
+    assert!(!bundled.contains("DeadMap"));
+    assert!(!bundled.contains("99999"));
+    assert!(!bundled.contains("88888"));
+
+    let stdout = compile_run(&workspace.path, "clang_nested_prog", &bundled);
+    assert_eq!(stdout, "5\n");
+}
+
+/// verifies Clang prunes uncalled constructors/`operator=` on class templates while keeping
+/// phase-1 non-dependent methods (`clear()`) called by live template methods.
+#[test]
+fn clang_template_phase1() {
+    if !has_clang() {
+        return;
+    }
+
+    let workspace = TempWorkspace::new("argo_clang_phase1");
+    let inc = workspace.path.join("inc");
+    fs::create_dir_all(&inc).unwrap();
+
+    fs::write(
+        inc.join("vec_tmpl.hpp"),
+        concat!(
+            "int uncalled_helper() { return 54321; }\n",
+            "template <typename Type>\n",
+            "class MiniVec {\n",
+            "    Type data[4]{};\n",
+            "    int count = 0;\n",
+            "    void clear() { count = 0; }\n",
+            "public:\n",
+            "    MiniVec() = default;\n",
+            "    explicit MiniVec(int init_count) : count(init_count) {}\n",
+            "    MiniVec& operator=(const MiniVec& other) {\n",
+            "        count = other.count + uncalled_helper();\n",
+            "        return *this;\n",
+            "    }\n",
+            "    void push_val(Type item) { data[count++] = item; }\n",
+            "    void reset_all() { clear(); }\n",
+            "    int len() const { return count; }\n",
+            "};\n",
+        ),
+    )
+    .unwrap();
+
+    let main_cpp = workspace.path.join("main.cpp");
+    fs::write(
+        &main_cpp,
+        concat!(
+            "#include <iostream>\n",
+            "#include \"vec_tmpl.hpp\"\n",
+            "int main() {\n",
+            "    MiniVec<int> vec(2);\n",
+            "    vec.reset_all();\n",
+            "    vec.push_val(9);\n",
+            "    std::cout << vec.len() << '\\n';\n",
+            "    return 0;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let bundled = bundle_semantic(
+        &inc,
+        &main_cpp,
+        BundleOptions {
+            strategy: BundleStrategyKind::Clang,
+            ..BundleOptions::default()
+        },
+    );
+
+    assert!(bundled.contains("class MiniVec"));
+    assert!(bundled.contains("void clear()"));
+    assert!(bundled.contains("void reset_all()"));
+    assert!(bundled.contains("void push_val("));
+    assert!(!bundled.contains("operator=("));
+    assert!(!bundled.contains("uncalled_helper"));
+    assert!(!bundled.contains("54321"));
+
+    let stdout = compile_run(&workspace.path, "clang_phase1_prog", &bundled);
+    assert_eq!(stdout, "1\n");
+}
+
+/// verifies header setup and global `operator new`/`delete` macros expand, retain transitive
+/// targets, and prune unrelated headers cleanly under both Tree-sitter and Clang.
+#[test]
+fn macro_expansion_roots() {
+    let workspace = TempWorkspace::new("argo_macro_roots");
+    let inc = workspace.path.join("inc");
+    fs::create_dir_all(&inc).unwrap();
+
+    fs::write(
+        inc.join("dead_mod.hpp"),
+        concat!(
+            "namespace lib::dead {\n",
+            "int unused_secret() { return 77777; }\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        inc.join("setup_lib.hpp"),
+        concat!(
+            "#include <cstdlib>\n",
+            "#include <new>\n",
+            "#include \"dead_mod.hpp\"\n",
+            "namespace lib {\n",
+            "namespace arena {\n",
+            "inline bool is_active = false;\n",
+            "inline void* alloc_mem(std::size_t bytes) {\n",
+            "    return std::malloc(bytes);\n",
+            "}\n",
+            "inline void free_mem(void* ptr) noexcept {\n",
+            "    std::free(ptr);\n",
+            "}\n",
+            "}\n",
+            "namespace io {\n",
+            "inline int read_magic() { return 41; }\n",
+            "inline int bonus_val() { return 1; }\n",
+            "}\n",
+            "}\n",
+            "#define SETUP_MAC \\\n",
+            "    using namespace lib; \\\n",
+            "    using lib::io::read_magic; \\\n",
+            "    using lib::io::bonus_val;\n",
+            "#define MAKE_ARENA_MAC \\\n",
+            "    void* operator new(std::size_t bytes) { \\\n",
+            "        if (lib::arena::is_active) return lib::arena::alloc_mem(bytes); \\\n",
+            "        return std::malloc(bytes); \\\n",
+            "    } \\\n",
+            "    void operator delete(void* ptr) noexcept { \\\n",
+            "        lib::arena::free_mem(ptr); \\\n",
+            "    }\n",
+        ),
+    )
+    .unwrap();
+
+    let main_cpp = workspace.path.join("main.cpp");
+    fs::write(
+        &main_cpp,
+        concat!(
+            "#include <iostream>\n",
+            "#include \"setup_lib.hpp\"\n",
+            "SETUP_MAC\n",
+            "MAKE_ARENA_MAC\n",
+            "int main() {\n",
+            "    arena::is_active = true;\n",
+            "    int* boxed = new int(read_magic() + bonus_val());\n",
+            "    std::cout << *boxed << '\\n';\n",
+            "    delete boxed;\n",
+            "    return 0;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let ts_bundle = bundle_semantic(
+        &inc,
+        &main_cpp,
+        BundleOptions {
+            strategy: BundleStrategyKind::TreeSitter,
+            ..BundleOptions::default()
+        },
+    );
+    assert!(ts_bundle.contains("SETUP_MAC"));
+    assert!(ts_bundle.contains("MAKE_ARENA_MAC"));
+    assert!(ts_bundle.contains("read_magic"));
+    assert!(ts_bundle.contains("alloc_mem"));
+    assert!(!ts_bundle.contains("unused_secret"));
+    assert!(!ts_bundle.contains("77777"));
+    let ts_out = compile_run(&workspace.path, "macro_roots_ts", &ts_bundle);
+    assert_eq!(ts_out, "42\n");
+
+    if has_clang() {
+        let clang_bundle = bundle_semantic(
+            &inc,
+            &main_cpp,
+            BundleOptions {
+                strategy: BundleStrategyKind::Clang,
+                ..BundleOptions::default()
+            },
+        );
+        assert!(clang_bundle.contains("SETUP_MAC"));
+        assert!(clang_bundle.contains("MAKE_ARENA_MAC"));
+        assert!(clang_bundle.contains("read_magic"));
+        assert!(clang_bundle.contains("alloc_mem"));
+        assert!(!clang_bundle.contains("unused_secret"));
+        assert!(!clang_bundle.contains("77777"));
+        let clang_out = compile_run(&workspace.path, "macro_roots_clang", &clang_bundle);
+        assert_eq!(clang_out, "42\n");
+    }
+}
+
+/// verifies helper functions called solely inside a lambda passed to `std::sort` survive
+/// under Level 2 Clang.
+#[test]
+fn clang_lambda_capture() {
+    if !has_clang() {
+        return;
+    }
+
+    let workspace = TempWorkspace::new("argo_clang_lambda");
+    let inc = workspace.path.join("inc");
+    fs::create_dir_all(&inc).unwrap();
+
+    fs::write(
+        inc.join("lambda_lib.hpp"),
+        concat!(
+            "int cmp_key(int val) { return val % 10; }\n",
+            "int dead_key(int val) { return val * 100; }\n",
+        ),
+    )
+    .unwrap();
+
+    let main_cpp = workspace.path.join("main.cpp");
+    fs::write(
+        &main_cpp,
+        concat!(
+            "#include <algorithm>\n",
+            "#include <iostream>\n",
+            "#include <vector>\n",
+            "#include \"lambda_lib.hpp\"\n",
+            "int main() {\n",
+            "    std::vector<int> nums{23, 11, 32};\n",
+            "    std::sort(nums.begin(), nums.end(), [](int left, int right) {\n",
+            "        return cmp_key(left) < cmp_key(right);\n",
+            "    });\n",
+            "    std::cout << nums[0] << ',' << nums[1] << ',' << nums[2] << '\\n';\n",
+            "    return 0;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let bundled = bundle_semantic(
+        &inc,
+        &main_cpp,
+        BundleOptions {
+            strategy: BundleStrategyKind::Clang,
+            ..BundleOptions::default()
+        },
+    );
+
+    assert!(bundled.contains("cmp_key"));
+    assert!(!bundled.contains("dead_key"));
+
+    let stdout = compile_run(&workspace.path, "clang_lambda_prog", &bundled);
+    assert_eq!(stdout, "11,32,23\n");
+}

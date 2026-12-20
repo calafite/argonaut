@@ -108,20 +108,20 @@ pub struct BundleArgs {
 }
 
 impl BundleArgs {
-    /// executes the `bundle` subcommand using the resolved configuration.
-    pub fn execute(self, config: &Configuration) -> Result<()> {
+    /// resolves CLI flags and workspace defaults into concrete `BundleOptions`.
+    pub fn resolve_options(&self, config: &Configuration) -> BundleOptions {
         let strategy = self.strategy.unwrap_or(config.bundle.strategy);
         let strip_local = self.strip_local || config.bundle.strip_local;
-        let minify = self.minify || self.aggressive_minify;
+        let minify = self.minify || self.aggressive_minify || self.minify_level.is_some();
         let minify_level = if self.aggressive_minify {
             Some(MinifyLevel::Aggressive)
         } else {
             self.minify_level.or(Some(config.bundle.minify_level))
         };
 
-        let options = BundleOptions {
-            out: self.out,
-            include_dirs: self.include_dirs,
+        BundleOptions {
+            out: self.out.clone(),
+            include_dirs: self.include_dirs.clone(),
             minify,
             strategy,
             verify: self.verify,
@@ -132,7 +132,12 @@ impl BundleArgs {
             no_dedup_includes: self.no_dedup_includes,
             minify_level,
             fallback: self.fallback,
-        };
+        }
+    }
+
+    /// executes the `bundle` subcommand using the resolved configuration.
+    pub fn execute(self, config: &Configuration) -> Result<()> {
+        let options = self.resolve_options(config);
         Bundler::execute_bundle(&self.file, options, config)
     }
 }
@@ -224,5 +229,42 @@ impl CompdbArgs {
     /// executes the `compdb` subcommand using the resolved configuration.
     pub fn execute(self, config: &Configuration) -> Result<()> {
         CompDb::execute_compdb(self.dir.as_deref(), self.out.as_deref(), config)
+    }
+}
+
+#[cfg(test)]
+/// unit tests for CLI bundle option resolution.
+mod tests {
+    use super::BundleArgs;
+    use crate::bundler::MinifyLevel;
+    use crate::config::settings::Configuration;
+    use clap::Parser;
+
+    /// wrapper parser for testing `BundleArgs` flag parsing.
+    #[derive(Parser)]
+    struct TestCli {
+        /// parsed bundle subcommand arguments.
+        #[command(flatten)]
+        args: BundleArgs,
+    }
+
+    /// verifies `--minify-level aggressive` and `--minify-level standard` imply `--minify`.
+    #[test]
+    fn minify_implied() {
+        let config = Configuration::default();
+
+        let agg_cli = TestCli::parse_from(["bundle", "--minify-level", "aggressive", "main.cpp"]);
+        let agg_opts = agg_cli.args.resolve_options(&config);
+        assert!(agg_opts.minify);
+        assert_eq!(agg_opts.minify_level, Some(MinifyLevel::Aggressive));
+
+        let std_cli = TestCli::parse_from(["bundle", "--minify-level", "standard", "main.cpp"]);
+        let std_opts = std_cli.args.resolve_options(&config);
+        assert!(std_opts.minify);
+        assert_eq!(std_opts.minify_level, Some(MinifyLevel::Standard));
+
+        let default_cli = TestCli::parse_from(["bundle", "main.cpp"]);
+        let default_opts = default_cli.args.resolve_options(&config);
+        assert!(!default_opts.minify);
     }
 }

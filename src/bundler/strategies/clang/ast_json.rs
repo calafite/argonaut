@@ -311,6 +311,9 @@ impl DeclGraph {
             for dep_id in &node.deps {
                 Self::enqueue(&self.nodes, dep_id, &mut live, &mut queue);
             }
+            for dep_id in &node.phase_one {
+                Self::enqueue(&self.nodes, dep_id, &mut live, &mut queue);
+            }
 
             Self::enqueue_types(
                 &self.nodes,
@@ -496,6 +499,17 @@ impl DeclGraph {
         queue: &mut VecDeque<String>,
     ) {
         for name in type_names {
+            if name.contains("::") {
+                if name.starts_with("std::") {
+                    continue;
+                }
+                if let Some(ids) = qual_types.get(name) {
+                    for id in ids {
+                        Self::enqueue(nodes, id, live, queue);
+                    }
+                }
+                continue;
+            }
             if let Some(ids) = qual_types.get(name) {
                 for id in ids {
                     Self::enqueue(nodes, id, live, queue);
@@ -730,8 +744,16 @@ impl<'a> WalkState<'a> {
         if in_friend {
             self.friend_decls.insert(decl_id.to_string());
         }
-        if Self::member_used(node, is_virtual) {
+        let spec_member = matches!(
+            parent_kind,
+            Some("ClassTemplateSpecializationDecl" | "ClassTemplatePartialSpecializationDecl")
+        );
+        if Self::member_used(node, is_virtual, spec_member) {
             self.used_members.insert(decl_id.to_string());
+        }
+
+        if kind == "UsingShadowDecl" {
+            self.link_shadow(node, parent_id, parent_kind, in_primary);
         }
 
         let mut decl_node = DeclNode {
@@ -966,7 +988,63 @@ impl<'a> WalkState<'a> {
                     self.collect_typeobj(arg_type, owner_id, in_primary);
                 }
             }
+            "LambdaExpr" => {
+                self.collect_lambda(node, owner_id, in_primary);
+            }
             _ => {}
+        }
+    }
+
+    /// links a child `UsingShadowDecl` target onto its enclosing `UsingDecl`.
+    fn link_shadow(
+        &mut self,
+        node: &Value,
+        parent_id: Option<&str>,
+        parent_kind: Option<&str>,
+        in_primary: bool,
+    ) {
+        if parent_kind != Some("UsingDecl") {
+            return;
+        }
+        let owner_id = match parent_id {
+            Some(owner) => owner,
+            None => return,
+        };
+        if let Some(target_id) = Self::nested_id(node, "target") {
+            self.add_edge(owner_id, &target_id, in_primary);
+        }
+    }
+
+    /// connects a `LambdaExpr`'s enclosing declaration to its closure record and `operator()`.
+    fn collect_lambda(&mut self, node: &Value, owner_id: &str, in_primary: bool) {
+        let inner = match node.get("inner").and_then(Value::as_array) {
+            Some(items) => items,
+            None => return,
+        };
+        for child in inner {
+            let child_kind = child.get("kind").and_then(Value::as_str).unwrap_or("");
+            if child_kind != "CXXRecordDecl" {
+                continue;
+            }
+            if let Some(rec_id) = child.get("id").and_then(Value::as_str) {
+                self.add_edge(owner_id, rec_id, in_primary);
+            }
+            let rec_inner = match child.get("inner").and_then(Value::as_array) {
+                Some(items) => items,
+                None => continue,
+            };
+            for member in rec_inner {
+                let mem_kind = member.get("kind").and_then(Value::as_str).unwrap_or("");
+                if !matches!(
+                    mem_kind,
+                    "CXXMethodDecl" | "CXXConversionDecl" | "FunctionTemplateDecl"
+                ) {
+                    continue;
+                }
+                if let Some(mem_id) = member.get("id").and_then(Value::as_str) {
+                    self.add_edge(owner_id, mem_id, in_primary);
+                }
+            }
         }
     }
 
@@ -1098,10 +1176,12 @@ impl<'a> WalkState<'a> {
             return;
         }
 
-        self.local_types
-            .entry(decl_node.name.clone())
-            .or_default()
-            .push(decl_node.id.clone());
+        if scope == DeclScope::TopLevel {
+            self.local_types
+                .entry(decl_node.name.clone())
+                .or_default()
+                .push(decl_node.id.clone());
+        }
 
         if !self.scope_stack.is_empty() {
             let mut full = self.scope_stack.clone();
@@ -1198,6 +1278,19 @@ impl<'a> WalkState<'a> {
         if self.keep_entry && in_entry && is_top {
             return true;
         }
+        if is_top && in_entry && Self::is_macroexp(node) {
+            return true;
+        }
+        if kind == "FunctionDecl"
+            && is_top
+            && in_entry
+            && matches!(
+                name,
+                "operator new" | "operator new[]" | "operator delete" | "operator delete[]"
+            )
+        {
+            return true;
+        }
         if kind == "FunctionDecl" && name == "main" && in_entry {
             return true;
         }
@@ -1211,6 +1304,20 @@ impl<'a> WalkState<'a> {
             return Self::is_dynamicvar(node);
         }
         false
+    }
+
+    /// returns whether `node` was expanded from a preprocessor macro invocation.
+    fn is_macroexp(node: &Value) -> bool {
+        let in_loc = node
+            .get("loc")
+            .and_then(|loc| loc.get("expansionLoc"))
+            .is_some();
+        let in_range = node
+            .get("range")
+            .and_then(|range| range.get("begin"))
+            .and_then(|begin| begin.get("expansionLoc"))
+            .is_some();
+        in_loc || in_range
     }
 
     /// returns whether `node` carries `ConstructorAttr`, `DestructorAttr`, or `InitPriorityAttr`.
@@ -1303,7 +1410,7 @@ impl<'a> WalkState<'a> {
     }
 
     /// checks whether a class member declaration is marked used, defaulted, deleted, or virtual.
-    fn member_used(node: &Value, is_virtual: bool) -> bool {
+    fn member_used(node: &Value, is_virtual: bool, spec_member: bool) -> bool {
         if is_virtual {
             return true;
         }
@@ -1325,6 +1432,14 @@ impl<'a> WalkState<'a> {
         ) || (kind == "CXXMethodDecl" && name == "operator=");
         if is_special {
             return is_used || is_referenced || is_deleted || is_defaulted;
+        }
+        if kind == "CXXMethodDecl" {
+            if is_deleted || is_defaulted {
+                return true;
+            }
+            if spec_member {
+                return is_used || is_referenced;
+            }
         }
         false
     }
@@ -1504,7 +1619,7 @@ impl<'a> WalkState<'a> {
         }
     }
 
-    /// pushes both qualified and leaf type identifiers from `raw_token` into `out`.
+    /// pushes qualified (non-`std`) and unqualified type identifiers from `raw_token` into `out`.
     fn push_typetoken(raw_token: &str, out: &mut HashSet<String>) {
         let clean = raw_token.trim_matches(':');
         if clean.is_empty() {
@@ -1513,11 +1628,6 @@ impl<'a> WalkState<'a> {
         if clean.contains("::") {
             if !clean.starts_with("std::") && !SKIP_TYPES.contains(&clean) {
                 out.insert(clean.to_string());
-            }
-            for part in clean.split("::") {
-                if Self::valid_typeident(part) {
-                    out.insert(part.to_string());
-                }
             }
         } else if Self::valid_typeident(clean) {
             out.insert(clean.to_string());

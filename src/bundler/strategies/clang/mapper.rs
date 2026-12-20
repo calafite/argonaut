@@ -261,7 +261,7 @@ impl ClangMapper {
         file_tops: &[&DeclSpan],
         line_map: &HashMap<PathBuf, Vec<usize>>,
     ) -> bool {
-        if !member.is_method && member.is_special {
+        if !member.is_method && member.is_data {
             return true;
         }
         if member.is_virtual {

@@ -381,7 +381,8 @@ impl TreeSitterShaker {
         let arity = BundleUtilities::extract_arity(child, ctx.source);
         let owner_type = BundleUtilities::extract_owner(child, ctx.source);
         let base_types = BundleUtilities::extract_bases(child, ctx.source);
-        let is_root = ctx.is_entry && BundleUtilities::is_root(child, ctx.source);
+        let macro_root = ctx.is_entry && Self::is_macronode(child) && self.uses_macro(block_text);
+        let is_root = ctx.is_entry && (BundleUtilities::is_root(child, ctx.source) || macro_root);
 
         self.blocks.push(CodeBlock {
             source_file: ctx.full_path.to_path_buf(),
@@ -401,6 +402,33 @@ impl TreeSitterShaker {
             raw_text: block_text.to_string(),
         });
         Ok(())
+    }
+
+    /// checks whether an entry AST node can represent a standalone macro invocation.
+    fn is_macronode(node: Node) -> bool {
+        matches!(
+            node.kind(),
+            "expression_statement"
+                | "declaration"
+                | "ERROR"
+                | "type_definition"
+                | "labeled_statement"
+        ) || node.has_error()
+    }
+
+    /// returns whether `block_text` references any collected header `#define` macro name.
+    fn uses_macro(&self, block_text: &str) -> bool {
+        let mut idents = HashSet::new();
+        BundleUtilities::extract_idents(block_text, &mut idents);
+        self.blocks.iter().any(|block| {
+            if block.is_entry {
+                return false;
+            }
+            match &block.kind {
+                BlockKind::MacroDef { name } => idents.contains(name),
+                _ => false,
+            }
+        })
     }
 
     /// extracts the directive keyword from a trimmed preprocessor line when present.
@@ -610,18 +638,18 @@ impl BundleStrategy for TreeSitterShaker {
         };
         self.extract_blocks(main_tree.root_node(), &mut ctx)?;
 
-        let resolved = SemanticResolver::resolve(&self.blocks, self.options);
+        let entry_text = if self.options.keep_entry {
+            Some(body_text.as_str())
+        } else {
+            None
+        };
+        let resolved = SemanticResolver::resolve(&self.blocks, self.options, entry_text);
         let mut macro_seeds = resolved.macro_seeds.clone();
         if self.options.keep_entry {
             BundleUtilities::extract_idents(&body_text, &mut macro_seeds);
         }
 
         let kept_macros = self.shake_macros(&macro_seeds);
-        let entry_text = if self.options.keep_entry {
-            Some(body_text.as_str())
-        } else {
-            None
-        };
 
         let output = SourceSlicer::assemble(AssemblyInput {
             blocks: &self.blocks,

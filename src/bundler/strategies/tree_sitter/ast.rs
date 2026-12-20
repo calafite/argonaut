@@ -62,6 +62,9 @@ pub(crate) struct MemberSpan {
     /// whether this member is a method declaration or definition.
     pub is_method: bool,
 
+    /// whether this member is a non-method data field, nested type, friend, or `static_assert`.
+    pub is_data: bool,
+
     /// whether this method is `virtual`, `override`, `final`, or pure virtual.
     pub is_virtual: bool,
 
@@ -870,7 +873,7 @@ impl BundleUtilities {
                 }
                 if Self::declared_symbols(node, source)
                     .iter()
-                    .any(|sym| sym == "main")
+                    .any(|sym| sym == "main" || Self::is_allocop(sym))
                 {
                     return true;
                 }
@@ -887,6 +890,18 @@ impl BundleUtilities {
             }
             _ => false,
         }
+    }
+
+    /// checks whether `sym` names a global replaceable `operator new` or `operator delete`.
+    fn is_allocop(sym: &str) -> bool {
+        let compact: String = sym
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect();
+        matches!(
+            compact.as_str(),
+            "operatornew" | "operatornew[]" | "operatordelete" | "operatordelete[]"
+        )
     }
 
     /// checks whether `node` carries a `constructor`, `destructor`, or `init_priority` attribute.
@@ -1173,6 +1188,7 @@ impl BundleUtilities {
                 end,
                 name: Self::member_name(node, source),
                 is_method: false,
+                is_data: true,
                 is_virtual: false,
                 is_special: true,
                 is_protocol: false,
@@ -1192,6 +1208,7 @@ impl BundleUtilities {
                 end,
                 name,
                 is_method: false,
+                is_data: true,
                 is_virtual: false,
                 is_special: unnamed,
                 is_protocol: false,
@@ -1235,6 +1252,7 @@ impl BundleUtilities {
             end,
             name,
             is_method,
+            is_data: !is_method,
             is_virtual,
             is_special,
             is_protocol,
