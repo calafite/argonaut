@@ -1,17 +1,19 @@
 // author: Walter Linhares
 // created: 2026-07-04
-// modified: 2026-12-19
+// modified: 2026-12-20
 
+use self::alpha::AlphaRenamer;
+use self::dictionary::{DictionaryBuilder, MacroPool};
+use self::phrase::PhraseCompactor;
 use super::lexer::LexUtil;
-
-mod assembly;
-mod lexer;
-
 use super::*;
-use std::{
-    cmp::Reverse,
-    collections::{HashMap, HashSet},
-};
+use std::collections::{HashMap, HashSet};
+
+mod alpha;
+mod assembly;
+mod dictionary;
+mod lexer;
+mod phrase;
 
 /// lexical token produced while scanning C++ source in minifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,231 +47,87 @@ enum PreprocCond {
     Other,
 }
 
-/// C++ keywords, primitive types, alternative operators, program entry identifiers, standard library
-/// identifiers, and directive names that must not be replaced by generated macros.
-const RESERVED_KEYWORDS: &[&str] = &[
-    "alignas",
-    "alignof",
-    "and",
-    "and_eq",
-    "asm",
-    "auto",
-    "bitand",
-    "bitor",
-    "bool",
-    "break",
-    "case",
-    "catch",
-    "char",
-    "char8_t",
-    "char16_t",
-    "char32_t",
-    "class",
-    "co_await",
-    "co_return",
-    "co_yield",
-    "compl",
-    "concept",
-    "const",
-    "const_cast",
-    "consteval",
-    "constexpr",
-    "constinit",
-    "continue",
-    "decltype",
-    "default",
-    "define",
-    "defined",
-    "delete",
-    "do",
-    "double",
-    "dynamic_cast",
-    "elif",
-    "else",
-    "endif",
-    "enum",
-    "error",
-    "explicit",
-    "export",
-    "extern",
-    "false",
-    "final",
-    "float",
-    "for",
-    "friend",
-    "goto",
-    "if",
-    "ifdef",
-    "ifndef",
-    "include",
-    "inline",
-    "int",
-    "line",
-    "long",
-    "main",
-    "mutable",
-    "namespace",
-    "new",
-    "noexcept",
-    "not",
-    "not_eq",
-    "nullptr",
-    "operator",
-    "or",
-    "or_eq",
-    "override",
-    "pragma",
-    "private",
-    "protected",
-    "public",
-    "register",
-    "reinterpret_cast",
-    "requires",
-    "return",
-    "short",
-    "signed",
-    "sizeof",
-    "static",
-    "static_assert",
-    "static_cast",
-    "std",
-    "struct",
-    "switch",
-    "template",
-    "this",
-    "thread_local",
-    "throw",
-    "true",
-    "try",
-    "typedef",
-    "typeid",
-    "typename",
-    "undef",
-    "union",
-    "unsigned",
-    "using",
-    "virtual",
-    "void",
-    "volatile",
-    "warning",
-    "wchar_t",
-    "while",
-    "xor",
-    "xor_eq",
-];
-
 /// multi-character C++ operators ordered longest-first for maximal-munch lexing.
 const MULTI_CHAR_OPS: &[&str] = &[
     "<<=", ">>=", "->*", "...", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "++", "--", "->",
     "::", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ".*", "##",
 ];
 
-/// compresses bundled C++ source code by stripping whitespace/comments and aliasing frequent
-/// identifiers via generated numbered macros.
+/// compresses bundled C++ source code using token/AST compaction and base-62 macro aliasing.
 pub struct Minifier;
+
 impl Minifier {
-    /// minifies input C++ source and returns the compressed source text.
+    /// minifies input C++ source with default standard C++20 settings.
     pub fn minify(input: &str) -> String {
-        let tokens = Self::lex_cpp(input);
-
-        let (frequency, existing) = Self::analyse(&tokens);
-
-        let (dictionary, definitions) = Self::optimise(frequency, &existing);
-        Self::assemble(tokens, &dictionary, &definitions)
+        Self::minify_with(input, &MinifyOptions::default())
     }
 
-    /// counts replaceable identifier frequencies and records all existing identifiers, including
-    /// symbols inside preprocessor directives, so generated macros cannot collide.
-    fn analyse(tokens: &[Token]) -> (HashMap<String, usize>, HashSet<String>) {
-        let mut frequency = HashMap::new();
-
-        let mut existing = HashSet::new();
-        for token in tokens {
-            match token {
-                Token::Word(word) => {
-                    existing.insert(word.clone());
-                    if Self::safe_macro(word) && word.len() >= 4 {
-                        *frequency.entry(word.clone()).or_insert(0) += 1;
-                    }
-                }
-                Token::Preproc(line) => {
-                    Self::collect_preproc(line, &mut existing);
-                }
-                Token::StringLiteral(_) | Token::CharLiteral(_) | Token::Punctuation(_) => {}
-            }
-        }
-        (frequency, existing)
-    }
-
-    /// collects identifier-like words from a preprocessor directive to avoid macro name collisions.
-    fn collect_preproc(line: &str, existing: &mut HashSet<String>) {
-        let mut current = String::new();
-        for character in line.chars() {
-            if LexUtil::is_ident(character) {
-                current.push(character);
-            } else if !current.is_empty() {
-                existing.insert(current.clone());
-                current.clear();
-            }
-        }
-
-        if !current.is_empty() {
-            existing.insert(current);
+    /// minifies input C++ source according to the selected profile and C++ standard version.
+    pub fn minify_with(input: &str, options: &MinifyOptions) -> String {
+        match options.level {
+            MinifyLevel::Standard => Self::minify_standard(input, options),
+            MinifyLevel::Aggressive => Self::minify_aggressive(input, options),
         }
     }
 
-    /// selects identifiers whose macro substitution yields net byte savings and builds
-    /// macro definitions without colliding with names already present.
-    fn optimise(
-        frequency: HashMap<String, usize>,
-        existing: &HashSet<String>,
-    ) -> (HashMap<String, String>, Vec<String>) {
-        let mut ranked: Vec<_> = frequency.into_iter().collect();
-        ranked.sort_by_key(Self::rank_tokens);
-
-        let mut dictionary = HashMap::new();
-
-        let mut macro_defs = Vec::new();
-
-        let mut counter = 0usize;
-        for (word, count) in ranked {
-            let mut macro_name = format!("Z{}", counter);
-            while existing.contains(&macro_name) {
-                counter += 1;
-                macro_name = format!("Z{}", counter);
-            }
-
-            let macro_len = macro_name.len();
-
-            let cost = 9 + macro_len + word.len();
-
-            let old_size = word.len() * count;
-
-            let new_size = macro_len * count;
-
-            let savings = old_size as isize - new_size as isize - cost as isize;
-            if savings > 10 {
-                dictionary.insert(word.clone(), macro_name.clone());
-                macro_defs.push(format!("#define {} {}", macro_name, word));
-                counter += 1;
-            }
-        }
-        (dictionary, macro_defs)
+    /// runs standard token-level minification with base-62 macros and directive compaction.
+    fn minify_standard(input: &str, options: &MinifyOptions) -> String {
+        let tokens = Self::lex_source(input, false);
+        let insert_after = Self::define_pos(&tokens);
+        let allow_keywords = !DictionaryBuilder::late_include(&tokens, insert_after);
+        let (frequency, existing, _preproc_words) =
+            DictionaryBuilder::analyse(&tokens, allow_keywords);
+        let mut pool = MacroPool::new(&existing, !allow_keywords);
+        let plan = DictionaryBuilder::optimise(frequency, &mut pool);
+        Self::assemble(tokens, &plan.dictionary, &plan.definitions, options)
     }
 
-    /// ranks candidate identifiers by their total byte contribution.
-    fn rank_tokens((word, count): &(String, usize)) -> Reverse<usize> {
-        Reverse(word.len() * *count)
+    /// runs aggressive minification with trailing return removal, scope-safe AST
+    /// alpha-renaming, digit-separator stripping, phrase aliasing, and base-62 macros.
+    fn minify_aggressive(input: &str, options: &MinifyOptions) -> String {
+        let stripped = PhraseCompactor::strip_return(input);
+        let renamed = AlphaRenamer::rename(&stripped);
+        let tokens = Self::lex_source(&renamed, true);
+        let insert_after = Self::define_pos(&tokens);
+        let allow_keywords = !DictionaryBuilder::late_include(&tokens, insert_after);
+        let (_initial_freq, existing, preproc_words) =
+            DictionaryBuilder::analyse(&tokens, allow_keywords);
+        let mut pool = MacroPool::new(&existing, !allow_keywords);
+        let cpp11_plus = options.std_version >= 11;
+
+        let (tokens, phrase_defs) = PhraseCompactor::alias_phrases(
+            tokens,
+            &mut pool,
+            allow_keywords,
+            &preproc_words,
+            cpp11_plus,
+        );
+
+        let phrase_macros: HashSet<String> = phrase_defs
+            .iter()
+            .filter_map(|line| line.strip_prefix("#define "))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .map(str::to_string)
+            .collect();
+
+        let (mut frequency, _after_existing, _after_preproc) =
+            DictionaryBuilder::analyse(&tokens, allow_keywords);
+        frequency.retain(|word, _| !phrase_macros.contains(word));
+
+        let plan = DictionaryBuilder::optimise(frequency, &mut pool);
+        let mut definitions = phrase_defs;
+        definitions.extend(plan.definitions);
+        Self::assemble(tokens, &plan.dictionary, &definitions, options)
     }
 }
 
 #[cfg(test)]
 /// unit tests for minification.
 mod tests {
-
     use super::*;
 
-    /// verifies language keywords, the program entry point, and standard library names are never replaced.
+    /// verifies `main` and directive symbols are never aliased, while conservative fallback
+    /// protects keywords when a late `#include` follows the insertion point.
     #[test]
     fn reserved_keywords() {
         let input = concat!(
@@ -281,37 +139,38 @@ mod tests {
             "    std::cout << s << very_long_constant_name;\n",
             "    return 0;\n",
             "}\n",
+            "#ifdef LATER\n",
+            "#include <string>\n",
+            "#endif\n",
         );
 
         let minified = Minifier::minify(input);
-
-        let include_pos = minified.rfind("#include <vector>").unwrap();
-
-        let define_pos = minified.find("#define Z0 very_long_constant_name").unwrap();
+        let include_pos = minified.rfind("#include<vector>").unwrap();
+        let define_pos = minified.find("#define a very_long_constant_name").unwrap();
         assert!(define_pos > include_pos);
-        assert!(minified.contains("constexpr int Z0=42;"));
+        assert!(minified.contains("constexpr int a=42;"));
         assert!(minified.contains("int main()"));
-        assert!(minified.contains("std::cout<<s<<Z0;"));
+        assert!(minified.contains("std::cout<<s<<a;"));
     }
 
-    /// verifies directive identifiers reserve names for generated macros.
+    /// verifies directive identifiers reserve short base-62 names for generated macros.
     #[test]
     fn macro_collisions() {
         let input = concat!(
-            "#ifdef Z0\n",
-            "#define Z1 1\n",
+            "#ifdef a\n",
+            "#define b 1\n",
             "#endif\n",
             "int very_long_identifier_value = 0;\n",
             "int f() { return very_long_identifier_value + very_long_identifier_value + very_long_identifier_value + very_long_identifier_value; }\n",
         );
 
         let minified = Minifier::minify(input);
-        assert!(!minified.contains("#define Z0 very_long_identifier_value"));
-        assert!(!minified.contains("#define Z1 very_long_identifier_value"));
-        assert!(minified.contains("#define Z2 very_long_identifier_value"));
+        assert!(!minified.contains("#define a very_long_identifier_value"));
+        assert!(!minified.contains("#define b very_long_identifier_value"));
+        assert!(minified.contains("#define c very_long_identifier_value"));
     }
 
-    /// verifies literal preservation and spacing between adjacent operators.
+    /// verifies literal preservation, standard banner, C++11+ `>>`, and operator spacing.
     #[test]
     fn literal_spacing() {
         let input = concat!(
@@ -323,6 +182,7 @@ mod tests {
         );
 
         let minified = Minifier::minify(input);
+        assert!(minified.starts_with("// argo\n"));
         assert!(minified.contains("return R\"tag(// kept /* too */)tag\""));
         assert!(minified.contains("1'000'000+0xFF'AA"));
         assert!(minified.contains("a/=2;"));
@@ -330,15 +190,17 @@ mod tests {
         assert!(minified.contains("a+ +a"));
         assert!(minified.contains("a- -a"));
         assert!(minified.contains("h< ::std::string>()"));
-        assert!(Minifier::punct_space('/', '*'));
-        assert!(Minifier::punct_space('/', '/'));
-        assert!(Minifier::punct_space('*', '/'));
-        assert!(Minifier::punct_space('+', '+'));
-        assert!(Minifier::punct_space('-', '-'));
-        assert!(Minifier::punct_space('<', ':'));
-        assert!(Minifier::punct_space('>', '>'));
-        assert!(Minifier::punct_space('.', '*'));
-        assert!(!Minifier::punct_space(';', '}'));
+        assert!(Minifier::punct_space('/', '*', true));
+        assert!(Minifier::punct_space('/', '/', true));
+        assert!(Minifier::punct_space('*', '/', true));
+        assert!(Minifier::punct_space('+', '+', true));
+        assert!(Minifier::punct_space('-', '-', true));
+        assert!(Minifier::punct_space('<', ':', true));
+        assert!(!Minifier::punct_space('>', '>', true));
+        assert!(Minifier::punct_space('>', '>', false));
+        assert!(Minifier::punct_space('>', '=', true));
+        assert!(Minifier::punct_space('.', '*', true));
+        assert!(!Minifier::punct_space(';', '}', true));
     }
 
     /// verifies generated macro definitions follow leading headers and precede source code and
@@ -367,20 +229,13 @@ mod tests {
         );
 
         let minified = Minifier::minify(input);
-
-        let include_pos = minified.find("#include <vector>").unwrap();
-
+        let include_pos = minified.find("#include<vector>").unwrap();
         let code_pos = minified.find("namespace").unwrap();
-
         let branch_pos = minified.find("#if defined(_WIN32)").unwrap();
-
-        let define_matches: Vec<_> = minified.match_indices("#define Z").collect();
-        assert!(!define_matches.is_empty());
-        for (define_pos, _) in define_matches {
-            assert!(define_pos > include_pos);
-            assert!(define_pos < code_pos);
-            assert!(define_pos < branch_pos);
-        }
+        let define_pos = minified.find("#define a very_long_parameter_name").unwrap();
+        assert!(define_pos > include_pos);
+        assert!(define_pos < code_pos);
+        assert!(define_pos < branch_pos);
     }
 
     /// verifies generated macro definitions are placed outside a leading conditional region
@@ -402,15 +257,80 @@ mod tests {
         );
 
         let minified = Minifier::minify(input);
-
-        let include_pos = minified.find("#include <iostream>").unwrap();
-
+        let include_pos = minified.find("#include<iostream>").unwrap();
         let ifdef_pos = minified.find("#ifdef SOME_FLAG").unwrap();
-
         let define_pos = minified
-            .find("#define Z0 very_long_identifier_name")
+            .find("#define a very_long_identifier_name")
             .unwrap();
         assert!(define_pos > include_pos);
         assert!(define_pos < ifdef_pos);
+    }
+
+    /// verifies directive compaction preserves object-like vs. function-like macro syntax and
+    /// strips embedded directive comments.
+    #[test]
+    fn preproc_compaction() {
+        assert_eq!(
+            Minifier::compact_preproc("#  include   <vector>  // std vec\n"),
+            "#include<vector>"
+        );
+        assert_eq!(
+            Minifier::compact_preproc("#include   \"local.hpp\"  /* local */\n"),
+            "#include\"local.hpp\""
+        );
+        assert_eq!(
+            Minifier::compact_preproc("#   define   OBJ   (x)   /* comment */ \n"),
+            "#define OBJ (x)"
+        );
+        assert_eq!(
+            Minifier::compact_preproc("#define   FN(x,  y)   ((x)  +  (y)) // sum\n"),
+            "#define FN(x, y) ((x) + (y))"
+        );
+        assert_eq!(
+            Minifier::compact_preproc("#define   LIT   \"a  /* kept */  b\"  \n"),
+            "#define LIT \"a  /* kept */  b\""
+        );
+    }
+
+    /// verifies base-62 pool yields 52 one-character names before two-character names.
+    #[test]
+    fn pool_order() {
+        let mut existing = HashSet::new();
+        existing.insert(String::from("a"));
+        let mut pool = MacroPool::new(&existing, true);
+
+        let first = pool.take_next();
+        assert_eq!(first, "b");
+        for _ in 0..50 {
+            let _ = pool.take_next();
+        }
+        let next_two = pool.take_next();
+        assert_eq!(next_two, "aa");
+    }
+
+    /// verifies trailing `return 0;` removal in `main()` leaves other return statements intact.
+    #[test]
+    fn strip_return() {
+        let input = "int main() {\n    int x = 1;\n    if (x == 2) return 1;\n    return 0;\n}\n";
+        let stripped = PhraseCompactor::strip_return(input);
+        assert!(stripped.contains("return 1;"));
+        assert!(!stripped.contains("return 0;"));
+    }
+
+    /// verifies alpha-renamer reuses short names across disjoint functions without touching
+    /// member accesses or qualified paths.
+    #[test]
+    fn alpha_scopes() {
+        let input = concat!(
+            "struct Pair { int first_field; };\n",
+            "int first_fn(int param_one) { Pair item{param_one}; return item.first_field; }\n",
+            "int second_fn(int param_two) { int local_val = param_two + 1; return local_val; }\n",
+        );
+        let renamed = AlphaRenamer::rename(input);
+        assert!(
+            renamed.contains("int first_fn(int a){") || renamed.contains("int first_fn(int a) {")
+        );
+        assert!(renamed.contains(".first_field"));
+        assert!(renamed.contains("int second_fn(int a)"));
     }
 }

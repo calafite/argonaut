@@ -58,8 +58,8 @@ fn minifier_compiles() {
     let source = concat!(
         "#include <iostream>\n",
         "#include <string>\n",
-        "#ifdef Z0\n",
-        "#define Z1 1\n",
+        "#ifdef a\n",
+        "#define b 1\n",
         "#endif\n",
         "constexpr long long large_decimal_constant = 1'000'000;\n",
         "template <typename ValueType> int check_type() { return 7; }\n",
@@ -81,18 +81,19 @@ fn minifier_compiles() {
 
     let minified = Minifier::minify(source);
 
-    let last_include = minified.rfind("#include <string>").unwrap();
+    let last_include = minified.rfind("#include<string>").unwrap();
 
-    let first_define = minified.find("#define Z2 ").unwrap();
+    let first_define = minified.find("#define c ").unwrap();
     assert!(first_define > last_include);
-    assert!(!minified.contains("#define Z0 "));
-    assert!(!minified.contains("#define Z1 large_decimal_constant"));
-    assert!(!minified.contains("#define Z1 first_term"));
-    assert!(minified.contains("#define Z2 large_decimal_constant"));
+    assert!(!minified.contains("#define a "));
+    assert!(!minified.contains("#define b large_decimal_constant"));
+    assert!(!minified.contains("#define b first_term"));
+    assert!(minified.contains("#define c int"));
+    assert!(minified.contains("#define d large_decimal_constant"));
     assert!(minified.contains("1'000'000"));
     assert!(minified.contains("R\"tag(//keep/*keep*/)tag\""));
     assert!(minified.contains("constexpr"));
-    assert!(minified.contains("int main()"));
+    assert!(minified.contains("main()"));
     assert!(minified.contains("std::cout"));
     assert!(minified.contains("/ *"));
     assert!(minified.contains("+ +"));
@@ -312,12 +313,10 @@ fn minifier_conditionals() {
 
     let cond_pos = minified.find("#if defined(SIMULATE_WIN32)").unwrap();
 
-    let define_matches: Vec<_> = minified.match_indices("#define Z").collect();
-    assert!(!define_matches.is_empty());
-    for (define_pos, _) in define_matches {
-        assert!(define_pos < code_pos);
-        assert!(define_pos < cond_pos);
-    }
+    let define_pos = minified.find("#define a ").unwrap();
+    assert!(define_pos < code_pos);
+    assert!(define_pos < cond_pos);
+    assert!(!minified.contains("#define Z"));
 
     let posix_out = compile_run(&workspace.path, "late_cond_posix", &minified);
     assert_eq!(posix_out, "63|202\n");

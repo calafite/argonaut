@@ -4,7 +4,7 @@
 //! executes bundling, optional transformations, and verification.
 
 use super::minify;
-use super::options::{BundleOptions, BundleStrategyKind};
+use super::options::{BundleOptions, BundleStrategyKind, MinifyLevel, MinifyOptions};
 use super::resolver::Resolver;
 use super::strategies::{
     BundleStrategy, topological::TopologicalInliner, tree_sitter::TreeSitterShaker,
@@ -45,7 +45,12 @@ impl Bundler {
             Ui::meta("minify", "enabled");
 
             let original_len = bundled.len();
-            bundled = minify::Minifier::minify(&bundled);
+
+            let minify_options = MinifyOptions {
+                level: options.minify_level.unwrap_or(MinifyLevel::Standard),
+                std_version: config.build.std,
+            };
+            bundled = minify::Minifier::minify_with(&bundled, &minify_options);
 
             let new_len = bundled.len();
 
