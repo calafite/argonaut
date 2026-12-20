@@ -4,11 +4,15 @@
 
 mod common;
 
-use argonaut::bundler::{BundleOptions, BundleStrategyKind, Bundler};
-use argonaut::config::settings::Configuration;
+use argonaut::bundler::resolver::Resolver;
+use argonaut::bundler::strategies::BundleStrategy;
+use argonaut::bundler::strategies::clang::{ClangConfig, ClangShaker};
+use argonaut::bundler::{BundleOptions, BundleStrategyKind, Bundler, ShakeOptions};
+use argonaut::config::settings::{BundleConfig, Configuration};
 use common::{TempWorkspace, compile_run};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 /// bundles `entry` with the Tree-sitter semantic strategy using explicit `options`.
 fn bundle_semantic(inc_dir: &Path, entry: &Path, options: BundleOptions) -> String {
@@ -663,4 +667,438 @@ fn concepts_specs() {
 
     let stdout = compile_run(&workspace.path, "concepts_prog", &bundled);
     assert_eq!(stdout, "7,1\n");
+}
+
+/// checks whether `clang++` is available on `PATH` for Level 2 Clang integration tests.
+fn has_clang() -> bool {
+    ClangShaker::is_available("clang++")
+}
+
+/// verifies Level 2 Clang prunes same-arity overloads by parameter type along with dead
+/// parameter types themselves.
+#[test]
+fn clang_type_overload() {
+    if !has_clang() {
+        return;
+    }
+
+    let workspace = TempWorkspace::new("argo_clang_overload");
+    let inc = workspace.path.join("inc");
+    fs::create_dir_all(&inc).unwrap();
+
+    fs::write(
+        inc.join("overload_lib.hpp"),
+        concat!(
+            "#include <iostream>\n",
+            "struct Matrix {\n",
+            "    int rows;\n",
+            "    int cols;\n",
+            "};\n",
+            "void print_val(int value) {\n",
+            "    std::cout << value << '\\n';\n",
+            "}\n",
+            "void print_val(const Matrix& mat) {\n",
+            "    std::cout << mat.rows << 'x' << mat.cols << '\\n';\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let main_cpp = workspace.path.join("main.cpp");
+    fs::write(
+        &main_cpp,
+        concat!(
+            "#include \"overload_lib.hpp\"\n",
+            "int main() {\n",
+            "    print_val(42);\n",
+            "    return 0;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let bundled = bundle_semantic(
+        &inc,
+        &main_cpp,
+        BundleOptions {
+            strategy: BundleStrategyKind::Clang,
+            ..BundleOptions::default()
+        },
+    );
+
+    assert!(bundled.contains("void print_val(int value)"));
+    assert!(!bundled.contains("const Matrix&"));
+    assert!(!bundled.contains("struct Matrix"));
+
+    let stdout = compile_run(&workspace.path, "clang_overload", &bundled);
+    assert_eq!(stdout, "42\n");
+}
+
+/// verifies Level 2 Clang attributes `auto` deduced method calls to the exact class method
+/// while pruning identically named methods on other classes and unused methods on the live class.
+#[test]
+fn clang_auto_methods() {
+    if !has_clang() {
+        return;
+    }
+
+    let workspace = TempWorkspace::new("argo_clang_auto");
+    let inc = workspace.path.join("inc");
+    fs::create_dir_all(&inc).unwrap();
+
+    fs::write(
+        inc.join("boxes.hpp"),
+        concat!(
+            "int unused_only_helper() { return 999; }\n",
+            "struct BoxA {\n",
+            "    int val;\n",
+            "    int query() const { return val * 2; }\n",
+            "    int unused() const { return unused_only_helper(); }\n",
+            "};\n",
+            "struct BoxB {\n",
+            "    int val;\n",
+            "    int query() const { return val * 3; }\n",
+            "};\n",
+            "BoxA make_box_a() { return BoxA{21}; }\n",
+            "BoxB make_box_b() { return BoxB{10}; }\n",
+        ),
+    )
+    .unwrap();
+
+    let main_cpp = workspace.path.join("main.cpp");
+    fs::write(
+        &main_cpp,
+        concat!(
+            "#include <iostream>\n",
+            "#include \"boxes.hpp\"\n",
+            "int main() {\n",
+            "    auto box = make_box_a();\n",
+            "    std::cout << box.query() << '\\n';\n",
+            "    return 0;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let bundled = bundle_semantic(
+        &inc,
+        &main_cpp,
+        BundleOptions {
+            strategy: BundleStrategyKind::Clang,
+            ..BundleOptions::default()
+        },
+    );
+
+    assert!(bundled.contains("struct BoxA"));
+    assert!(bundled.contains("query()"));
+    assert!(!bundled.contains("unused()"));
+    assert!(!bundled.contains("unused_only_helper"));
+    assert!(!bundled.contains("struct BoxB"));
+    assert!(!bundled.contains("make_box_b"));
+
+    let stdout = compile_run(&workspace.path, "clang_auto", &bundled);
+    assert_eq!(stdout, "42\n");
+}
+
+/// verifies Level 2 Clang prunes dependent helpers in discarded `if constexpr` branches while
+/// preserving phase-1 non-dependent helpers referenced in discarded branches.
+#[test]
+fn clang_if_constexpr() {
+    if !has_clang() {
+        return;
+    }
+
+    let workspace = TempWorkspace::new("argo_clang_constexpr");
+    let inc = workspace.path.join("inc");
+    fs::create_dir_all(&inc).unwrap();
+
+    fs::write(
+        inc.join("meta_lib.hpp"),
+        concat!(
+            "template <typename Type>\n",
+            "int helper_phase1(Type val) { return static_cast<int>(val) + 5; }\n",
+            "template <typename Type>\n",
+            "int helper_phase2(Type val) { return static_cast<int>(val) + 12345; }\n",
+            "template <typename Type>\n",
+            "int compute(Type input) {\n",
+            "    if constexpr (sizeof(Type) > 100) {\n",
+            "        return helper_phase1(0) + helper_phase2(input);\n",
+            "    } else {\n",
+            "        return static_cast<int>(input) + 10;\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let main_cpp = workspace.path.join("main.cpp");
+    fs::write(
+        &main_cpp,
+        concat!(
+            "#include <iostream>\n",
+            "#include \"meta_lib.hpp\"\n",
+            "int main() {\n",
+            "    std::cout << compute(7) << '\\n';\n",
+            "    return 0;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let bundled = bundle_semantic(
+        &inc,
+        &main_cpp,
+        BundleOptions {
+            strategy: BundleStrategyKind::Clang,
+            ..BundleOptions::default()
+        },
+    );
+
+    assert!(bundled.contains("int helper_phase1"));
+    assert!(!bundled.contains("int helper_phase2"));
+    assert!(!bundled.contains("12345"));
+
+    let gcc_out = compile_run(&workspace.path, "clang_constexpr_gcc", &bundled);
+    assert_eq!(gcc_out, "17\n");
+
+    let clang_src = workspace.path.join("clang_constexpr_clang.cpp");
+    let clang_bin = workspace.path.join("clang_constexpr_clang.out");
+    fs::write(&clang_src, &bundled).unwrap();
+    let compile_status = Command::new("clang++")
+        .arg("-std=c++20")
+        .arg(&clang_src)
+        .arg("-o")
+        .arg(&clang_bin)
+        .output()
+        .expect("failed to run clang++");
+    assert!(
+        compile_status.status.success(),
+        "clang++ failed to compile bundle:\n{}\n{}",
+        String::from_utf8_lossy(&compile_status.stderr),
+        bundled
+    );
+    let run_out = Command::new(&clang_bin).output().unwrap();
+    assert!(run_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout), "17\n");
+}
+
+/// verifies `<bits/stdc++.h>` triggers Clang PCH creation in `cache_dir` and reuses it on
+/// subsequent runs while producing a valid runnable bundle.
+#[test]
+fn clang_bits_pch() {
+    if !has_clang() {
+        return;
+    }
+
+    let workspace = TempWorkspace::new("argo_clang_pch");
+    let inc = workspace.path.join("inc");
+    let pch_cache = workspace.path.join("pch_cache");
+    fs::create_dir_all(&inc).unwrap();
+
+    fs::write(
+        inc.join("bits_lib.hpp"),
+        concat!(
+            "#include <bits/stdc++.h>\n",
+            "int live_sum(const std::vector<int>& nums) {\n",
+            "    return std::accumulate(nums.begin(), nums.end(), 0);\n",
+            "}\n",
+            "int dead_bits_fn() { return 12345; }\n",
+        ),
+    )
+    .unwrap();
+
+    let main_cpp = workspace.path.join("main.cpp");
+    fs::write(
+        &main_cpp,
+        concat!(
+            "#include \"bits_lib.hpp\"\n",
+            "int main() {\n",
+            "    std::vector<int> vals{2, 4, 6};\n",
+            "    std::cout << live_sum(vals) << '\\n';\n",
+            "    return 0;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let resolver = Resolver::new(vec![inc]);
+    let config = ClangConfig {
+        compiler: String::from("clang++"),
+        std_version: 20,
+        cache_dir: Some(pch_cache.clone()),
+    };
+    let mut shaker = ClangShaker::with_options(ShakeOptions::default(), config.clone());
+    let first_bundle = shaker
+        .bundle(&main_cpp, &resolver)
+        .expect("cold PCH Clang bundle should succeed");
+
+    let mut pch_files = Vec::new();
+    for entry in fs::read_dir(&pch_cache).unwrap().flatten() {
+        let candidate = entry.path().join("stdc++.h.pch");
+        if candidate.is_file() {
+            pch_files.push(candidate);
+        }
+    }
+    assert_eq!(pch_files.len(), 1, "expected one cached stdc++.h.pch");
+    let first_mtime = fs::metadata(&pch_files[0]).unwrap().modified().unwrap();
+
+    let mut warm_shaker = ClangShaker::with_options(ShakeOptions::default(), config);
+    let second_bundle = warm_shaker
+        .bundle(&main_cpp, &resolver)
+        .expect("warm PCH Clang bundle should succeed");
+    let second_mtime = fs::metadata(&pch_files[0]).unwrap().modified().unwrap();
+
+    assert_eq!(first_mtime, second_mtime);
+    assert_eq!(first_bundle, second_bundle);
+    assert!(first_bundle.contains("#include <bits/stdc++.h>"));
+    assert!(first_bundle.contains("live_sum"));
+    assert!(!first_bundle.contains("dead_bits_fn"));
+
+    let stdout = compile_run(&workspace.path, "clang_pch_prog", &first_bundle);
+    assert_eq!(stdout, "12\n");
+}
+
+/// verifies `--strip-local` creates a stripped mirror before Clang AST parsing so `#ifdef LOCAL`
+/// debug headers and calls never enter the bundle.
+#[test]
+fn clang_strip_local() {
+    if !has_clang() {
+        return;
+    }
+
+    let workspace = TempWorkspace::new("argo_clang_local");
+    let inc = workspace.path.join("inc");
+    fs::create_dir_all(&inc).unwrap();
+
+    fs::write(
+        inc.join("debug_only.hpp"),
+        "void debug_dump(int val) { (void)val; }\n",
+    )
+    .unwrap();
+    fs::write(
+        inc.join("math_lib.hpp"),
+        concat!(
+            "int add_one(int val) { return val + 1; }\n",
+            "int local_helper(int val) { return val * 10; }\n",
+        ),
+    )
+    .unwrap();
+
+    let main_cpp = workspace.path.join("main.cpp");
+    fs::write(
+        &main_cpp,
+        concat!(
+            "#include <iostream>\n",
+            "#include \"math_lib.hpp\"\n",
+            "#ifdef LOCAL\n",
+            "#include \"debug_only.hpp\"\n",
+            "#endif\n",
+            "int main() {\n",
+            "    int ans = add_one(9);\n",
+            "#ifdef LOCAL\n",
+            "    debug_dump(local_helper(ans));\n",
+            "#endif\n",
+            "    std::cout << ans << '\\n';\n",
+            "    return 0;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let bundled = bundle_semantic(
+        &inc,
+        &main_cpp,
+        BundleOptions {
+            strategy: BundleStrategyKind::Clang,
+            strip_local: true,
+            ..BundleOptions::default()
+        },
+    );
+
+    assert!(bundled.contains("add_one"));
+    assert!(!bundled.contains("debug_dump"));
+    assert!(!bundled.contains("local_helper"));
+    assert!(!bundled.contains("LOCAL"));
+
+    let stdout = compile_run(&workspace.path, "clang_local_prog", &bundled);
+    assert_eq!(stdout, "10\n");
+}
+
+/// verifies missing `clang++` returns an actionable error by default and falls back cleanly to
+/// `tree-sitter` under `--fallback` or `--strategy auto`.
+#[test]
+fn clang_missing_fallback() {
+    let workspace = TempWorkspace::new("argo_clang_missing");
+    let inc = workspace.path.join("inc");
+    fs::create_dir_all(&inc).unwrap();
+
+    fs::write(
+        inc.join("lib.hpp"),
+        "int keep_me() { return 7; }\nint drop_me() { return 9; }\n",
+    )
+    .unwrap();
+    let main_cpp = workspace.path.join("main.cpp");
+    fs::write(
+        &main_cpp,
+        concat!(
+            "#include <iostream>\n",
+            "#include \"lib.hpp\"\n",
+            "int main() {\n",
+            "    std::cout << keep_me() << '\\n';\n",
+            "    return 0;\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let bundler = Bundler::new(vec![inc]);
+    let config = Configuration {
+        bundle: BundleConfig {
+            clang_compiler: Some(String::from("definitely-missing-clang-argonaut")),
+            ..BundleConfig::default()
+        },
+        ..Configuration::default()
+    };
+
+    let err = bundler
+        .bundle_configured(
+            &main_cpp,
+            &BundleOptions {
+                strategy: BundleStrategyKind::Clang,
+                fallback: false,
+                ..BundleOptions::default()
+            },
+            &config,
+        )
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("--strategy tree-sitter"));
+    assert!(msg.contains("argo doctor"));
+
+    let fb_bundle = bundler
+        .bundle_configured(
+            &main_cpp,
+            &BundleOptions {
+                strategy: BundleStrategyKind::Clang,
+                fallback: true,
+                ..BundleOptions::default()
+            },
+            &config,
+        )
+        .expect("fallback should succeed with tree-sitter");
+    assert!(fb_bundle.contains("keep_me"));
+    assert!(!fb_bundle.contains("drop_me"));
+
+    let auto_bundle = bundler
+        .bundle_configured(
+            &main_cpp,
+            &BundleOptions {
+                strategy: BundleStrategyKind::Auto,
+                ..BundleOptions::default()
+            },
+            &config,
+        )
+        .expect("auto should fall back to tree-sitter");
+    assert!(auto_bundle.contains("keep_me"));
+    assert!(!auto_bundle.contains("drop_me"));
 }

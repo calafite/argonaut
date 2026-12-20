@@ -1,6 +1,6 @@
 // author: Walter Linhares
 // created: 2026-06-23
-// modified: 2026-12-19
+// modified: 2026-12-20
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +24,11 @@ impl Resolver {
     /// creates a resolver that searches configured include directories in priority order.
     pub fn new(include_dirs: Vec<PathBuf>) -> Self {
         Self { include_dirs }
+    }
+
+    /// returns the configured include search directories in priority order.
+    pub fn include_dirs(&self) -> &[PathBuf] {
+        &self.include_dirs
     }
 
     /// searches the current directory for quoted targets, then checks configured include paths.

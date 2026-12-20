@@ -8,7 +8,7 @@ Beyond bundling, it compiles solutions, isolates test runs with Linux seccomp sa
 
 ## Overview
 
-- AST-based bundling parses local `#include` headers with Tree-sitter, traces symbols reachable from `main()`, and strips unused structs, templates, and functions.
+- AST-based bundling supports Level 1 semantic `tree-sitter` reachability (the zero-dependency default) and Level 2 hybrid `clang` analysis (with `auto` fallback), tracing symbols reachable from `main()` and stripping unused declarations, methods, macros, and redundant includes.
 - Kernel sandboxing wraps local test execution in `libseccomp` BPF filters to block network sockets, process cloning, and filesystem writes.
 - Crash tracing intercepts runtime faults during test runs and invokes an embedded GDB Python script to report the offending source line.
 - Hardware profiling combines Linux `perf`, perf sampling, Valgrind Cachegrind, `llvm-mca`, and compiler vectorization reports, with named baseline snapshots for before-and-after comparisons.
@@ -120,7 +120,7 @@ argo bundle A.cpp -o submit.cpp -M --verify
 | `argo debug <FILE>` | Compiles with `-g -O1` and `-fsanitize=address,undefined` (ASan + UBSan). | `-I <DIR>`, `-s <STD>`, `--pch`, `--no-pch` |
 | `argo test [TARGET]` | Runs tests under seccomp (picks newest binary if omitted) with GDB crash traces. | `--input`, `--no-input`, `--eps <EPS>`, `--ignore-case`, `--checker <BIN>`, `--case <ID>`, `-r`/`--rebuild` |
 | `argo new <NAME>` | Scaffolds a problem directory and `<name>.cpp` from your template. | `-f`/`--force` |
-| `argo bundle <FILE>` | Bundles local `#include` headers into a single submission file. | `-o <OUT>`, `-I <DIR>`, `-M`/`--minify`, `--strategy tree-sitter\|topological`, `--verify`, `--strip-local`, `--copy` |
+| `argo bundle <FILE>` | Bundles local `#include` headers into a single submission file. | `-o <OUT>`, `-I <DIR>`, `-M`/`--minify`, `--minify-level standard\|aggressive`, `--aggressive-minify`, `--strategy tree-sitter\|clang\|auto\|topological`, `--fallback`, `--keep-entry`, `--keep-methods`, `--no-dedup-includes`, `--verify`, `--strip-local`, `--copy` |
 | `argo format <FILE>` | Formats C++ source files via `clang-format` using `.clang-format` or the built-in CP profile. | |
 | `argo peek <FILE>` | Emits compiled assembly (`-S`) and optionally cross-compiles to RISC-V 64. | `-o <OUT>`, `--debug`, `--reduced`, `-m <MODE>`, `-s <STD>`, `-I <DIR>`, `--clean`, `--demangle`, `--compare <MODE>` |
 | `argo listen` | Starts the HTTP daemon for Competitive Companion payloads. | `-p`/`--port <PORT>` (default `10045`), `-s`/`--short`, `--group-batch`, `--exit-after-batch` |

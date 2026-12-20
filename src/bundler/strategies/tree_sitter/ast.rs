@@ -15,7 +15,7 @@ const PROTOCOL_METHODS: &[&str] = &[
 
 /// syntactic parameter count interval `(min, max)` for a C++ function or template.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ArityRange {
+pub(crate) struct ArityRange {
     /// minimum required argument count (excluding defaulted parameters and variadic packs).
     pub min: usize,
 
@@ -49,7 +49,7 @@ pub(super) enum UsingKind {
 
 /// byte span and semantic metadata for a member inside a struct or class body.
 #[derive(Debug, Clone)]
-pub(super) struct MemberSpan {
+pub(crate) struct MemberSpan {
     /// inclusive start byte offset in the parsed source buffer.
     pub start: usize,
 
@@ -87,7 +87,7 @@ pub(super) struct MemberSpan {
 
 /// semantic classification of an extracted top-level declaration or preprocessor directive.
 #[derive(Debug, Clone)]
-pub(super) enum BlockKind {
+pub(crate) enum BlockKind {
     /// ordinary function, variable, class, struct, enum, or type alias declaration.
     Regular,
     /// free or out-of-line overloaded operator declaration or definition.

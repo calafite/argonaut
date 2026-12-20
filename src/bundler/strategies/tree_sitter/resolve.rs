@@ -31,7 +31,7 @@ const TRAIT_TYPES: &[&str] = &[
 
 /// output of fixed-point semantic reachability resolution.
 #[derive(Debug, Default)]
-pub(super) struct ResolveResult {
+pub(crate) struct ResolveResult {
     /// indices of surviving non-macro blocks, directives, aliases, and specializations.
     pub live_blocks: HashSet<usize>,
 

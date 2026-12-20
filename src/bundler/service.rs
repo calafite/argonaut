@@ -7,7 +7,10 @@ use super::minify;
 use super::options::{BundleOptions, BundleStrategyKind, MinifyLevel, MinifyOptions};
 use super::resolver::Resolver;
 use super::strategies::{
-    BundleStrategy, topological::TopologicalInliner, tree_sitter::TreeSitterShaker,
+    BundleStrategy,
+    clang::{ClangConfig, ClangShaker},
+    topological::TopologicalInliner,
+    tree_sitter::TreeSitterShaker,
 };
 use crate::config::settings::Configuration;
 use crate::utils::clipboard::Clipboard;
@@ -113,7 +116,7 @@ impl Bundler {
         &self,
         entry_point: &Path,
         options: &BundleOptions,
-        _config: &Configuration,
+        config: &Configuration,
     ) -> Result<String> {
         if !entry_point.is_file() {
             anyhow::bail!(
@@ -133,20 +136,44 @@ impl Bundler {
                 inliner.bundle(entry_point, &self.resolver)
             }
             BundleStrategyKind::Clang => {
-                if options.fallback {
-                    Ui::info("Clang strategy is not implemented yet; falling back to tree-sitter");
-                    let mut shaker = TreeSitterShaker::with_options(shake_opts);
-                    shaker.bundle(entry_point, &self.resolver)
-                } else {
+                let compiler = ClangShaker::resolve_compiler(config);
+                if !ClangShaker::is_available(&compiler) {
+                    if options.fallback {
+                        Ui::warn(format!(
+                            "Clang compiler '{}' not found; falling back to tree-sitter strategy",
+                            compiler
+                        ));
+                        let mut shaker = TreeSitterShaker::with_options(shake_opts);
+                        return shaker.bundle(entry_point, &self.resolver);
+                    }
                     anyhow::bail!(
-                        "Clang strategy is not implemented yet; use --strategy tree-sitter or --strategy topological"
+                        "Clang compiler '{}' was not found. Install clang++, pass --strategy tree-sitter or --fallback, or run `argo doctor`.",
+                        compiler
                     );
                 }
+                let clang_cfg = ClangConfig {
+                    compiler,
+                    std_version: config.build.std,
+                    cache_dir: None,
+                };
+                let mut shaker = ClangShaker::with_options(shake_opts, clang_cfg);
+                shaker.bundle(entry_point, &self.resolver)
             }
             BundleStrategyKind::Auto => {
-                Ui::info("Clang strategy is not implemented yet; using tree-sitter");
-                let mut shaker = TreeSitterShaker::with_options(shake_opts);
-                shaker.bundle(entry_point, &self.resolver)
+                let compiler = ClangShaker::resolve_compiler(config);
+                if ClangShaker::is_available(&compiler) {
+                    let clang_cfg = ClangConfig {
+                        compiler,
+                        std_version: config.build.std,
+                        cache_dir: None,
+                    };
+                    let mut shaker = ClangShaker::with_options(shake_opts, clang_cfg);
+                    shaker.bundle(entry_point, &self.resolver)
+                } else {
+                    Ui::info("clang++ not found; falling back to tree-sitter strategy");
+                    let mut shaker = TreeSitterShaker::with_options(shake_opts);
+                    shaker.bundle(entry_point, &self.resolver)
+                }
             }
         }
     }

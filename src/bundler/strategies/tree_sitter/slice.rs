@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 /// inputs required to slice surviving declarations and assemble the single-file bundle.
-pub(super) struct AssemblyInput<'a> {
+pub(crate) struct AssemblyInput<'a> {
     /// all collected library and entry blocks in original traversal order.
     pub blocks: &'a [CodeBlock],
 
@@ -37,15 +37,18 @@ pub(super) struct AssemblyInput<'a> {
 
     /// whether to omit standard C++ headers covered by `<bits/stdc++.h>`.
     pub dedup_includes: bool,
+
+    /// strategy label displayed in the generated output banner.
+    pub banner: &'a str,
 }
 
 /// stateless source slicer and namespace-grouped C++ bundle assembler.
-pub(super) struct SourceSlicer;
+pub(crate) struct SourceSlicer;
 
 impl SourceSlicer {
     /// removes pruned member spans from a class or struct's `raw_text` in reverse byte-offset
     /// order so surrounding declarations, access specifiers, and braces stay intact.
-    pub(super) fn slice_class(
+    pub(crate) fn slice_class(
         raw_text: &str,
         block_start: usize,
         members: &[MemberSpan],
@@ -116,7 +119,7 @@ impl SourceSlicer {
 
     /// slices surviving blocks, prunes system includes, groups declarations by contiguous
     /// namespace path, and normalizes output whitespace.
-    pub(super) fn assemble(input: AssemblyInput<'_>) -> String {
+    pub(crate) fn assemble(input: AssemblyInput<'_>) -> String {
         let mut live_files = HashSet::new();
         live_files.insert(input.entry_path.to_path_buf());
 
@@ -183,7 +186,7 @@ impl SourceSlicer {
         let mut output = String::new();
         output
             .push_str("// ====================================================================\n");
-        output.push_str("// Bundled by Argonaut (Tree-Sitter AST Shaker)\n");
+        output.push_str(&format!("// Bundled by Argonaut ({})\n", input.banner));
         output.push_str(
             "// ====================================================================\n\n",
         );

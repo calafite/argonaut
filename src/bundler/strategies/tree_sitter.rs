@@ -12,11 +12,13 @@ use crate::bundler::macros::{MacroBlock, MacroShaker};
 use crate::bundler::options::ShakeOptions;
 use crate::bundler::resolver::{Resolver, parse_include};
 use anyhow::{Context, Result};
-use ast::{ArityRange, BlockKind, MemberSpan};
+use ast::ArityRange;
+pub(crate) use ast::{BlockKind, MemberSpan};
+pub(crate) use resolve::ResolveResult;
 use resolve::SemanticResolver;
 use scope::{BlockRefs, ScopeWalker, ScopedRef, ValueRef};
-use slice::{AssemblyInput, SourceSlicer};
-use std::collections::HashSet;
+pub(crate) use slice::{AssemblyInput, SourceSlicer};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tree_sitter::{Node, Parser};
@@ -28,51 +30,75 @@ mod slice;
 
 /// top-level declaration or preprocessor directive extracted from an included header or entry.
 #[derive(Debug, Clone)]
-struct CodeBlock {
+pub(crate) struct CodeBlock {
     /// canonical path of the header or entry file containing this block.
-    source_file: PathBuf,
+    pub source_file: PathBuf,
 
     /// whether this block originated in the entry translation unit.
-    is_entry: bool,
+    pub is_entry: bool,
 
     /// whether this entry block is an unconditional reachability root.
-    is_root: bool,
+    pub is_root: bool,
 
     /// enclosing namespace stack at the point where this block was declared.
-    namespaces: Vec<String>,
+    pub namespaces: Vec<String>,
 
     /// per-segment `inline` namespace flags aligned with `namespaces`.
-    inline_mask: Vec<bool>,
+    pub inline_mask: Vec<bool>,
 
     /// symbols defined by this block that can satisfy dependencies of other blocks.
-    defined_symbols: Vec<String>,
+    pub defined_symbols: Vec<String>,
 
     /// whether this block declares a type (`struct`, `class`, `enum`, `union`, `typedef`, alias).
-    is_type: bool,
+    pub is_type: bool,
 
     /// syntactic parameter count interval when this block declares a function or template.
-    arity: Option<ArityRange>,
+    pub arity: Option<ArityRange>,
 
     /// owning type qualifier for out-of-line method declarations (`Point::print_debug`).
-    owner_type: Option<ScopedRef>,
+    pub owner_type: Option<ScopedRef>,
 
     /// base-class `ScopedRef` targets when this block defines a class or struct.
-    base_types: Vec<ScopedRef>,
+    pub base_types: Vec<ScopedRef>,
 
     /// semantic classification of this block.
-    kind: BlockKind,
+    pub kind: BlockKind,
 
     /// four-channel references extracted for this block (header-only for classes with members).
-    refs: BlockRefs,
+    pub refs: BlockRefs,
 
     /// intra-class member spans and metadata when this block defines a class or struct.
-    members: Vec<MemberSpan>,
+    pub members: Vec<MemberSpan>,
 
     /// byte offset of `raw_text` start inside the parsed source buffer.
-    block_start: usize,
+    pub block_start: usize,
 
     /// source slice of the declaration or directive including any trailing semicolon.
-    raw_text: String,
+    pub raw_text: String,
+}
+
+/// extracted translation unit buffers, blocks, and includes shared with hybrid Clang bundling.
+pub(crate) struct ExtractedUnit {
+    /// all extracted blocks from local headers and the entry file.
+    pub blocks: Vec<CodeBlock>,
+
+    /// unresolved system include directives with file provenance.
+    pub system_includes: Vec<IncludeEntry>,
+
+    /// canonical path of the entry translation unit.
+    pub entry_path: PathBuf,
+
+    /// comment-stripped entry body with `#include` directives removed.
+    pub entry_body: String,
+
+    /// canonical file path mapped to exact parsed buffer (stripped if `strip_local` is set).
+    pub file_buffers: HashMap<PathBuf, Vec<u8>>,
+
+    /// whether pre-parse `--strip-local` modified the entry file or any local header.
+    pub any_stripped: bool,
+
+    /// canonical paths of the entry file and all transitive local headers.
+    pub local_files: HashSet<PathBuf>,
 }
 
 /// bundles C++ translation units using Tree-sitter AST parsing and semantic reachability
@@ -90,6 +116,12 @@ pub struct TreeSitterShaker {
     /// dead-code elimination scope flags controlling local stripping, entry/method shaking,
     /// and include deduplication.
     options: ShakeOptions,
+
+    /// parsed source buffers keyed by canonical file path when extracting for Clang.
+    file_buffers: HashMap<PathBuf, Vec<u8>>,
+
+    /// whether `--strip-local` modified any parsed source file during extraction.
+    any_stripped: bool,
 }
 
 /// traversal state passed across AST block extraction calls.
@@ -131,6 +163,8 @@ impl TreeSitterShaker {
             system_includes: Vec::new(),
             blocks: Vec::new(),
             options,
+            file_buffers: HashMap::new(),
+            any_stripped: false,
         }
     }
 
@@ -156,10 +190,16 @@ impl TreeSitterShaker {
 
         let source = if self.options.strip_local {
             let raw_text = String::from_utf8_lossy(&raw_bytes);
-            LocalStripper::strip_local(&raw_text).into_bytes()
+            let stripped = LocalStripper::strip_local(&raw_text).into_bytes();
+            if stripped != raw_bytes {
+                self.any_stripped = true;
+            }
+            stripped
         } else {
             raw_bytes
         };
+
+        self.file_buffers.insert(full_path.clone(), source.clone());
 
         let tree = parser
             .parse(&source, None)
@@ -415,9 +455,18 @@ impl TreeSitterShaker {
 
     /// runs fixed-point macro shaking over collected header (and entry when shaken) macros.
     fn shake_macros(&self, seeds: &HashSet<String>) -> HashSet<usize> {
+        Self::shake_macros_for(&self.blocks, seeds, self.options.keep_entry)
+    }
+
+    /// runs fixed-point macro shaking over `blocks` given `seeds` and `keep_entry`.
+    pub(crate) fn shake_macros_for(
+        blocks: &[CodeBlock],
+        seeds: &HashSet<String>,
+        keep_entry: bool,
+    ) -> HashSet<usize> {
         let mut macro_blocks = Vec::new();
-        for (index, block) in self.blocks.iter().enumerate() {
-            if block.is_entry && self.options.keep_entry {
+        for (index, block) in blocks.iter().enumerate() {
+            if block.is_entry && keep_entry {
                 continue;
             }
             match &block.kind {
@@ -442,6 +491,82 @@ impl TreeSitterShaker {
         }
         MacroShaker::shake(&macro_blocks, seeds)
     }
+
+    /// extracts C++ identifier tokens from `text` into `refs`.
+    pub(crate) fn extract_idents(text: &str, refs: &mut HashSet<String>) {
+        BundleUtilities::extract_idents(text, refs);
+    }
+
+    /// extracts blocks, system includes, and exact source buffers matching Clang's view.
+    pub(crate) fn extract_unit(
+        entry: &Path,
+        resolver: &Resolver,
+        options: ShakeOptions,
+    ) -> Result<ExtractedUnit> {
+        let mut shaker = Self::with_options(options);
+        let mut parser = Parser::new();
+        let lang_err = "Failed to load tree-sitter C++ grammar";
+        parser
+            .set_language(&tree_sitter_cpp::LANGUAGE.into())
+            .context(lang_err)?;
+
+        let entry_path = entry.canonicalize().unwrap_or_else(|_| entry.to_path_buf());
+        let read_err = || format!("Failed to read entry file: {}", entry_path.display());
+        let raw_bytes = fs::read(&entry_path).with_context(read_err)?;
+        let entry_bytes = if options.strip_local {
+            let raw_text = String::from_utf8_lossy(&raw_bytes);
+            let stripped = LocalStripper::strip_local(&raw_text).into_bytes();
+            if stripped != raw_bytes {
+                shaker.any_stripped = true;
+            }
+            stripped
+        } else {
+            raw_bytes
+        };
+
+        shaker
+            .file_buffers
+            .insert(entry_path.clone(), entry_bytes.clone());
+
+        let entry_clean = strip_comments(&String::from_utf8_lossy(&entry_bytes));
+        let body_lines = shaker.parse_includes(&entry_clean, &entry_path, resolver, &mut parser)?;
+        let entry_body = body_lines.join("\n");
+
+        let parse_err = "Failed to parse main entry file";
+        let main_tree = parser.parse(&entry_bytes, None).context(parse_err)?;
+        let mut ctx = ExtractCtx {
+            source: &entry_bytes,
+            resolver,
+            full_path: &entry_path,
+            parser: &mut parser,
+            current_ns: Vec::new(),
+            inline_mask: Vec::new(),
+            is_entry: true,
+        };
+        shaker.extract_blocks(main_tree.root_node(), &mut ctx)?;
+
+        for block in &mut shaker.blocks {
+            if block.is_entry && matches!(block.kind, BlockKind::Directive) {
+                let kept_lines: Vec<&str> = block
+                    .raw_text
+                    .lines()
+                    .filter(|line| parse_include(line).is_none())
+                    .collect();
+                block.raw_text = kept_lines.join("\n");
+            }
+        }
+
+        let local_files = shaker.file_buffers.keys().cloned().collect();
+        Ok(ExtractedUnit {
+            blocks: shaker.blocks,
+            system_includes: shaker.system_includes,
+            entry_path,
+            entry_body,
+            file_buffers: shaker.file_buffers,
+            any_stripped: shaker.any_stripped,
+            local_files,
+        })
+    }
 }
 
 impl BundleStrategy for TreeSitterShaker {
@@ -451,6 +576,8 @@ impl BundleStrategy for TreeSitterShaker {
         self.visited_files.clear();
         self.system_includes.clear();
         self.blocks.clear();
+        self.file_buffers.clear();
+        self.any_stripped = false;
 
         let mut parser = Parser::new();
         parser
@@ -505,6 +632,7 @@ impl BundleStrategy for TreeSitterShaker {
             entry_text,
             keep_methods: self.options.keep_methods,
             dedup_includes: self.options.dedup_includes,
+            banner: "Tree-Sitter AST Shaker",
         });
         Ok(output)
     }

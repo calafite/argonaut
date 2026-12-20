@@ -10,7 +10,7 @@ use tree_sitter::Node;
 
 /// qualified or unqualified C++ symbol reference.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct ScopedRef {
+pub(crate) struct ScopedRef {
     /// namespace or enclosing type path segments preceding the leaf name.
     pub path: Vec<String>,
 
@@ -43,7 +43,7 @@ impl ScopedRef {
 
 /// value, function, or indirect callable reference with optional syntactic call arity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct ValueRef {
+pub(crate) struct ValueRef {
     /// qualified or unqualified target symbol.
     pub target: ScopedRef,
 
@@ -53,7 +53,7 @@ pub(super) struct ValueRef {
 
 /// four-channel references extracted from a C++ declaration, signature, or body.
 #[derive(Debug, Clone, Default)]
-pub(super) struct BlockRefs {
+pub(crate) struct BlockRefs {
     /// type names referenced in type positions, template arguments, bases, and constraints.
     pub type_refs: HashSet<ScopedRef>,
 
