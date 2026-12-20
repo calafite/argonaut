@@ -12,6 +12,7 @@ Beyond bundling, it compiles solutions, isolates test runs with Linux seccomp sa
 - Kernel sandboxing wraps local test execution in `libseccomp` BPF filters to block network sockets, process cloning, and filesystem writes.
 - Crash tracing intercepts runtime faults during test runs and invokes an embedded GDB Python script to report the offending source line.
 - Hardware profiling combines Linux `perf`, perf sampling, Valgrind Cachegrind, `llvm-mca`, and compiler vectorization reports, with named baseline snapshots for before-and-after comparisons.
+- The profiler is embedded in the `argo` binary. Each run prepares its own temporary copy; you do not need to install the Python scripts separately.
 - Stress testing and interactive judging automate randomized counterexample discovery and line-by-line stdio interaction against custom judges.
 - Browser ingestion runs a local HTTP daemon that receives problem limits and sample test cases from the Competitive Companion extension.
 
@@ -20,10 +21,10 @@ Beyond bundling, it compiles solutions, isolates test runs with Linux seccomp sa
 Argonaut is written in Rust and relies on `g++` (or `clang++`) and `libseccomp` on Linux, plus optional system tools depending on which subcommands you use.
 
 ```bash
-# Ubuntu/Debian
+# ubuntu/debian
 sudo apt install g++ gdb libseccomp-dev linux-tools-common linux-tools-generic valgrind llvm clang-format python3 binutils
 
-# Fedora
+# fedora
 sudo dnf install gcc-c++ gdb libseccomp-devel perf valgrind llvm clang-tools-extra python3 binutils
 ```
 
@@ -80,6 +81,8 @@ argo case rm 2 A
 ### 4. Run sandboxed tests
 
 Execute the compiled binary against saved test cases in `.argo/tests/<name>/` under the seccomp sandbox, enforcing the memory limit parsed from the source header. If no target is given, Argonaut picks the most recently compiled binary.
+
+On Linux, the timeout covers both execution and capture, so inherited output pipes cannot keep a timed run waiting indefinitely. Captured stdout and stderr share a 16 MiB limit. Argonaut reports a capture error if the limit is exceeded.
 
 ```bash
 argo test
@@ -147,7 +150,6 @@ Argonaut keeps generated binaries, build metadata, helper scripts, test fixtures
     ├── A.errors
     ├── A.s
     ├── tracer.py
-    ├── profiler.py
     ├── profiles/
     │   └── A/
     │       └── baseline.json
@@ -161,15 +163,8 @@ Argonaut keeps generated binaries, build metadata, helper scripts, test fixtures
 
 Argonaut reads settings from `Config.toml` in your platform config directory (such as `~/.config/argo/Config.toml` on Linux). Run `argo config --init` to generate a default configuration file, or `argo config --path` to print its resolved location.
 
-```toml
-[scaffold]
-template_path = "~/cp/template.cpp"
-short_name = true
+Argonaut rejects unknown settings rather than silently ignoring them. See the [configuration guide](docs/configuration.md) for the supported keys and an example file.
 
-[build]
-include_dirs = ["~/cp/library"]
-compiler = "g++"
-std = 20
-log_file = true
-pch = false
-```
+## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the clean-checkout build, strict Rust and Python checks, source-header rules, and the optional staged-file hook.
