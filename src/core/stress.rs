@@ -1,8 +1,15 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
+//! differential stress testing and result orchestration.
+
+mod evaluation;
+
 use crate::config::settings::Configuration;
 use crate::core::cases::CaseManager;
 use crate::core::compiler::Compiler;
-use crate::core::runner::{ExecutionResult, Runner, RunnerFlags};
-use crate::core::tester::{TestOptions, Tester};
+use crate::core::runner::{Runner, RunnerFlags};
 use crate::utils::paths::ProjectLayout;
 use crate::utils::temp::TempDir;
 use crate::utils::ui::Ui;
@@ -13,117 +20,117 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
-/// Default wall-clock safety timeout in milliseconds for generator, brute, and checker runs.
+/// default wall-clock safety timeout in milliseconds for generator, brute, and checker runs.
 const AUX_TIMEOUT_MS: u64 = 10_000;
 
-/// Configuration parameters governing a differential stress-testing run.
+/// configuration parameters governing a differential stress-testing run.
 #[derive(Debug, Clone)]
 pub struct StressConfig {
-    /// Path to the candidate solution source (`.cpp`/`.s`/`.asm`) or compiled binary.
+    /// path to the candidate solution source (`.cpp`/`.s`/`.asm`) or compiled binary.
     pub solution: PathBuf,
-    /// Path to the brute-force reference source or compiled binary.
+    /// path to the brute-force reference source or compiled binary.
     pub brute: PathBuf,
-    /// Path to the test generator source or compiled binary receiving a 1-based seed argument.
+    /// path to the test generator source or compiled binary receiving a 1-based seed argument.
     pub generator: PathBuf,
-    /// Optional path to a custom checker source or binary receiving `<in> <actual> <expected>`.
+    /// optional path to a custom checker source or binary receiving `<in> <actual> <expected>`.
     pub checker: Option<PathBuf>,
-    /// Total number of generated seeds (`1..=cases`) to execute.
+    /// total number of generated seeds (`1..=cases`) to execute.
     pub cases: usize,
-    /// Maximum number of concurrent worker threads to spawn.
+    /// maximum number of concurrent worker threads to spawn.
     pub jobs: usize,
-    /// Optional per-case wall-clock time limit in milliseconds enforced on the candidate solution.
+    /// optional per-case wall-clock time limit in milliseconds enforced on the candidate solution.
     pub time_limit_ms: Option<u64>,
-    /// Optional memory limit in megabytes enforced on the candidate solution.
+    /// optional memory limit in megabytes enforced on the candidate solution.
     pub memory_limit_mb: Option<usize>,
-    /// Optional floating-point comparison tolerance when no custom checker is configured.
+    /// optional floating-point comparison tolerance when no custom checker is configured.
     pub eps: Option<f64>,
-    /// Whether non-numeric token comparisons ignore ASCII case differences.
+    /// whether non-numeric token comparisons ignore ASCII case differences.
     pub ignore_case: bool,
-    /// Whether to persist the lowest failing seed's `(input, expected)` pair as a saved test case.
+    /// whether to persist the lowest failing seed's `(input, expected)` pair as a saved test case.
     pub save: bool,
 }
 
-/// Result returned by [`StressTester::run_stress`] summarizing pass or counterexample status.
+/// result returned by [`StressTester::run_stress`] summarizing pass or counterexample status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StressOutcome {
-    /// All generated stress cases matched the reference output within configured constraints.
+    /// all generated stress cases matched the reference output within configured constraints.
     Passed {
-        /// Total number of stress cases executed.
+        /// total number of stress cases executed.
         cases: usize,
     },
-    /// At least one seed failed; reports the lowest failing seed and optional saved case ID.
+    /// at least one seed failed; reports the lowest failing seed and optional saved case ID.
     Failed {
-        /// Lowest 1-based seed that produced a failure.
+        /// lowest 1-based seed that produced a failure.
         seed: usize,
-        /// Short verdict label (`WA`, `TLE`, `MLE`, or `RTE`).
+        /// short verdict label (`WA`, `TLE`, `MLE`, or `RTE`).
         verdict: String,
-        /// Human-readable description of the failure cause.
+        /// human-readable description of the failure cause.
         detail: String,
-        /// Generated input that triggered the failure.
+        /// generated input that triggered the failure.
         input: String,
-        /// Reference output produced by the brute-force binary.
+        /// reference output produced by the brute-force binary.
         expected: String,
-        /// Standard output captured from the candidate solution.
+        /// standard output captured from the candidate solution.
         actual: String,
-        /// Numeric test case ID assigned when `save` is enabled, if saved.
+        /// numeric test case ID assigned when `save` is enabled, if saved.
         saved_case_id: Option<u32>,
     },
 }
 
-/// Prepared executable path paired with sanitizer instrumentation metadata.
+/// prepared executable path paired with sanitizer instrumentation metadata.
 #[derive(Debug, Clone)]
 struct PreparedBinary {
-    /// Filesystem path to the compiled or prebuilt executable.
+    /// filesystem path to the compiled or prebuilt executable.
     path: PathBuf,
-    /// Whether the binary is instrumented with ASan/UBSan.
+    /// whether the binary is instrumented with ASan/UBSan.
     is_sanitizer: bool,
 }
 
-/// Collection of all prepared executables required for a stress run.
+/// collection of all prepared executables required for a stress run.
 #[derive(Debug, Clone)]
 struct PreparedExecutables {
-    /// Prepared candidate solution binary.
+    /// prepared candidate solution binary.
     solution: PreparedBinary,
-    /// Prepared brute-force reference binary.
+    /// prepared brute-force reference binary.
     brute: PreparedBinary,
-    /// Prepared deterministic generator binary.
+    /// prepared deterministic generator binary.
     generator: PreparedBinary,
-    /// Optional prepared custom checker binary.
+    /// optional prepared custom checker binary.
     checker: Option<PreparedBinary>,
 }
 
-/// Counterexample details captured by a worker thread prior to optional fixture saving.
+/// counterexample details captured by a worker thread prior to optional fixture saving.
 struct StressFailure {
     /// 1-based seed that triggered the failure.
     seed: usize,
-    /// Short verdict label (`WA`, `TLE`, `MLE`, or `RTE`).
+    /// short verdict label (`WA`, `TLE`, `MLE`, or `RTE`).
     verdict: String,
-    /// Human-readable description of the failure cause.
+    /// human-readable description of the failure cause.
     detail: String,
-    /// Generated input fed to both solution and brute-force binaries.
+    /// generated input fed to both solution and brute-force binaries.
     input: String,
-    /// Reference output produced by the brute-force binary.
+    /// reference output produced by the brute-force binary.
     expected: String,
-    /// Standard output captured from the candidate solution.
+    /// standard output captured from the candidate solution.
     actual: String,
 }
 
-/// Per-worker temporary scratch file paths cleaned up automatically on drop.
+/// per-worker temporary scratch file paths cleaned up automatically on drop.
 struct WorkerScratch {
     /// RAII temporary directory housing this worker's scratch files.
     _temp: TempDir,
-    /// Empty stdin file passed to the generator process.
+    /// empty stdin file passed to the generator process.
     empty_stdin: PathBuf,
-    /// File storing the generated input for the active seed.
+    /// file storing the generated input for the active seed.
     gen_input: PathBuf,
-    /// Temporary file storing candidate output for custom checker verification.
+    /// temporary file storing candidate output for custom checker verification.
     check_actual: PathBuf,
-    /// Temporary file storing expected output for custom checker verification.
+    /// temporary file storing expected output for custom checker verification.
     check_expected: PathBuf,
 }
 
 impl WorkerScratch {
-    /// Allocates a unique scratch directory and creates an empty stdin file for a worker thread.
+    /// allocates a unique scratch directory and creates an empty stdin file for a worker thread.
     fn new() -> Result<Self> {
         let temp = TempDir::create("stress")?;
         let dir = temp.path();
@@ -146,11 +153,11 @@ impl WorkerScratch {
     }
 }
 
-/// Differential stress-testing service coordinating concurrent generator, brute, and solution runs.
+/// differential stress-testing service coordinating concurrent generator, brute, and solution runs.
 pub struct StressTester;
 
 impl StressTester {
-    /// Compiles inputs as needed and runs `stress_config.cases` trials across worker threads.
+    /// compiles inputs as needed and runs `stress_config.cases` trials across worker threads.
     pub fn run_stress(
         stress_config: StressConfig,
         app_config: &Configuration,
@@ -231,7 +238,7 @@ impl StressTester {
         })
     }
 
-    /// Runs [`Self::run_stress`], renders terminal progress and diagnostics, and errors on failure.
+    /// runs [`Self::run_stress`], renders terminal progress and diagnostics, and errors on failure.
     pub fn execute_stress(stress_config: StressConfig, app_config: &Configuration) -> Result<()> {
         Ui::section("Stress Testing");
         Ui::meta("solution", stress_config.solution.display());
@@ -271,7 +278,7 @@ impl StressTester {
         }
     }
 
-    /// Compiles or validates the solution, brute, generator, and optional checker executables.
+    /// compiles or validates the solution, brute, generator, and optional checker executables.
     fn prepare_all(
         stress_config: &StressConfig,
         app_config: &Configuration,
@@ -292,7 +299,7 @@ impl StressTester {
         })
     }
 
-    /// Prepares a single source or binary path and inspects it for sanitizer instrumentation.
+    /// prepares a single source or binary path and inspects it for sanitizer instrumentation.
     fn prepare_bin(path: &Path, app_config: &Configuration) -> Result<PreparedBinary> {
         let bin_path = Compiler::prepare_exec(path, app_config)?;
         let is_sanitizer = Runner::has_sanitizer(&bin_path);
@@ -302,7 +309,7 @@ impl StressTester {
         })
     }
 
-    /// Executes stress seeds in a loop until all seeds finish or `stop_flag` is raised.
+    /// executes stress seeds in a loop until all seeds finish or `stop_flag` is raised.
     fn run_worker(
         executables: &PreparedExecutables,
         stress_config: &StressConfig,
@@ -343,7 +350,7 @@ impl StressTester {
         }
     }
 
-    /// Generates input for `seed`, executes brute and solution binaries, and evaluates correctness.
+    /// generates input for `seed`, executes brute and solution binaries, and evaluates correctness.
     fn run_seed(
         seed: usize,
         executables: &PreparedExecutables,
@@ -403,7 +410,7 @@ impl StressTester {
         let sol_res =
             Runner::run_captured(&executables.solution.path, &scratch.gen_input, sol_flags)?;
 
-        if let Some(failure) = Self::check_solution(
+        if let Some(failure) = evaluation::check_solution(
             seed,
             &sol_res,
             &gen_res.stdout,
@@ -413,7 +420,7 @@ impl StressTester {
             return Ok(Some(failure));
         }
 
-        Self::compare_out(
+        evaluation::compare_output(
             seed,
             executables,
             stress_config,
@@ -424,152 +431,7 @@ impl StressTester {
         )
     }
 
-    /// Checks whether `sol_res` failed with `TLE`, `MLE`, or `RTE`.
-    fn check_solution(
-        seed: usize,
-        sol_res: &ExecutionResult,
-        input: &str,
-        expected: &str,
-        mem_mb: Option<usize>,
-    ) -> Option<StressFailure> {
-        let time_ms = sol_res.time_nanos as f64 / 1_000_000.0;
-        if sol_res.timed_out {
-            return Some(StressFailure {
-                seed,
-                verdict: "TLE".to_string(),
-                detail: format!("Time Limit Exceeded ({time_ms:.2} ms)"),
-                input: input.to_string(),
-                expected: expected.to_string(),
-                actual: sol_res.stdout.clone(),
-            });
-        }
-
-        if Tester::is_mle(sol_res, mem_mb) {
-            return Some(StressFailure {
-                seed,
-                verdict: "MLE".to_string(),
-                detail: format!("Memory Limit Exceeded ({} KB)", sol_res.peak_memory_kb),
-                input: input.to_string(),
-                expected: expected.to_string(),
-                actual: sol_res.stdout.clone(),
-            });
-        }
-
-        if !sol_res.status.success() {
-            let trimmed_stderr = sol_res.stderr.trim();
-            let detail = if trimmed_stderr.is_empty() {
-                format!("Runtime Error ({})", sol_res.status)
-            } else {
-                format!("Runtime Error ({}): {trimmed_stderr}", sol_res.status)
-            };
-            return Some(StressFailure {
-                seed,
-                verdict: "RTE".to_string(),
-                detail,
-                input: input.to_string(),
-                expected: expected.to_string(),
-                actual: sol_res.stdout.clone(),
-            });
-        }
-
-        None
-    }
-
-    /// Compares solution output against expected output using a custom checker or token comparator.
-    fn compare_out(
-        seed: usize,
-        executables: &PreparedExecutables,
-        stress_config: &StressConfig,
-        scratch: &WorkerScratch,
-        input: &str,
-        expected: &str,
-        actual: &str,
-    ) -> Result<Option<StressFailure>> {
-        if let Some(ref checker) = executables.checker {
-            return Self::run_checker(seed, checker, scratch, input, expected, actual);
-        }
-
-        let options = TestOptions {
-            eps: stress_config.eps,
-            ignore_case: stress_config.ignore_case,
-            ..TestOptions::default()
-        };
-        if Tester::check_output(actual, expected, &options) {
-            return Ok(None);
-        }
-
-        Ok(Some(StressFailure {
-            seed,
-            verdict: "WA".to_string(),
-            detail: "Output mismatch against brute-force reference".to_string(),
-            input: input.to_string(),
-            expected: expected.to_string(),
-            actual: actual.to_string(),
-        }))
-    }
-
-    /// Invokes a custom checker executable with `<in> <actual> <expected>` and classifies `WA` if failed.
-    fn run_checker(
-        seed: usize,
-        checker: &PreparedBinary,
-        scratch: &WorkerScratch,
-        input: &str,
-        expected: &str,
-        actual: &str,
-    ) -> Result<Option<StressFailure>> {
-        let actual_err = || {
-            format!(
-                "Failed to write checker actual output to {}",
-                scratch.check_actual.display()
-            )
-        };
-        fs::write(&scratch.check_actual, actual).with_context(actual_err)?;
-
-        let expected_err = || {
-            format!(
-                "Failed to write checker expected output to {}",
-                scratch.check_expected.display()
-            )
-        };
-        fs::write(&scratch.check_expected, expected).with_context(expected_err)?;
-
-        let checker_args = [
-            scratch.gen_input.to_string_lossy().into_owned(),
-            scratch.check_actual.to_string_lossy().into_owned(),
-            scratch.check_expected.to_string_lossy().into_owned(),
-        ];
-        let checker_flags = Self::build_flags(checker, Some(AUX_TIMEOUT_MS), None);
-        let checker_res = Runner::run_args(
-            &checker.path,
-            &checker_args,
-            &scratch.gen_input,
-            checker_flags,
-        )?;
-
-        if !checker_res.timed_out && checker_res.status.success() {
-            return Ok(None);
-        }
-
-        let trimmed_stderr = checker_res.stderr.trim();
-        let detail = if checker_res.timed_out {
-            "Checker Timed Out".to_string()
-        } else if trimmed_stderr.is_empty() {
-            "Wrong Answer".to_string()
-        } else {
-            trimmed_stderr.to_string()
-        };
-
-        Ok(Some(StressFailure {
-            seed,
-            verdict: "WA".to_string(),
-            detail,
-            input: input.to_string(),
-            expected: expected.to_string(),
-            actual: actual.to_string(),
-        }))
-    }
-
-    /// Stores `failure` if no lower failing seed has been recorded yet and signals workers to stop.
+    /// stores `failure` if no lower failing seed has been recorded yet and signals workers to stop.
     fn record_failure(
         failure_slot: &Mutex<Option<StressFailure>>,
         stop_flag: &AtomicBool,
@@ -589,7 +451,7 @@ impl StressTester {
         stop_flag.store(true, Ordering::Release);
     }
 
-    /// Stores the first fatal worker error and signals all workers to stop.
+    /// stores the first fatal worker error and signals all workers to stop.
     fn record_error(
         error_slot: &Mutex<Option<anyhow::Error>>,
         stop_flag: &AtomicBool,
@@ -605,7 +467,7 @@ impl StressTester {
         stop_flag.store(true, Ordering::Release);
     }
 
-    /// Builds `RunnerFlags` tuned for `binary` sanitizer support and optional resource limits.
+    /// builds `RunnerFlags` tuned for `binary` sanitizer support and optional resource limits.
     fn build_flags(
         binary: &PreparedBinary,
         time_ms: Option<u64>,

@@ -1,3 +1,7 @@
+// author: Walter Linhares
+// created: 2026-12-06
+// modified: 2026-12-19
+
 mod common;
 
 use argonaut::config::settings::Configuration;
@@ -13,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Probes `g++` and `clang++` and returns the first compiler supporting `-fsanitize=address,undefined`.
-fn find_sanitizer_compiler() -> Option<&'static str> {
+/// probes `g++` and `clang++` and returns the first compiler supporting `-fsanitize=address,undefined`.
+fn sanitizer_compiler() -> Option<&'static str> {
     for candidate in ["g++", "clang++"] {
         let mut child = match Command::new(candidate)
             .args([
@@ -43,10 +47,10 @@ fn find_sanitizer_compiler() -> Option<&'static str> {
     None
 }
 
-/// Writes `source` to `<dir>/<stem>.cpp`, creates `.argo/tests/<stem>/in_1.txt` and
+/// writes `source` to `<dir>/<stem>.cpp`, creates `.argo/tests/<stem>/in_1.txt` and
 /// `out_1.txt`, compiles the source in release or debug mode, and returns the binary path and
 /// `in_1.txt` path.
-fn build_with_single_test(
+fn build_test(
     dir: &Path,
     stem: &str,
     source: &str,
@@ -86,10 +90,10 @@ fn build_with_single_test(
     (binary, in_file)
 }
 
-/// Verifies `Formatter::format` invokes real `clang-format` on an unformatted temporary `.cpp`
+/// verifies `Formatter::format` invokes real `clang-format` on an unformatted temporary `.cpp`
 /// file and writes cleanly formatted C++ back to disk.
 #[test]
-fn formatter_formats_unformatted_cpp_cleanly() {
+fn format_cpp() {
     let workspace = TempWorkspace::new("argo_int_format");
     fs::write(
         workspace.path.join(".clang-format"),
@@ -110,10 +114,10 @@ fn formatter_formats_unformatted_cpp_cleanly() {
     assert!(formatted.contains("return 0;"));
 }
 
-/// Verifies `Compiler::build`, `Tester::run_suite`, and `Runner::run_captured` for both
+/// verifies `Compiler::build`, `Tester::run_suite`, and `Runner::run_captured` for both
 /// `AC` with stdout exceeding 64 KiB and `WA` when expected output mismatches.
 #[test]
-fn compiler_and_tester_handle_large_output_ac_and_wa() {
+fn large_output() {
     let workspace = TempWorkspace::new("argo_int_ac_wa");
     let source = concat!(
         "#include <iostream>\n",
@@ -129,7 +133,7 @@ fn compiler_and_tester_handle_large_output_ac_and_wa() {
     let expected_large = "1234567890\n".repeat(7000);
     assert!(expected_large.len() > 65_536);
 
-    let (binary, in_file) = build_with_single_test(
+    let (binary, in_file) = build_test(
         &workspace.path,
         "large_out",
         source,
@@ -158,10 +162,10 @@ fn compiler_and_tester_handle_large_output_ac_and_wa() {
     assert_ne!(ac_exec.stdout.trim(), "wrong_answer");
 }
 
-/// Verifies `Compiler::build` and `Tester::run_suite` enforce a `150 ms` `Time Limit:` header on
+/// verifies `Compiler::build` and `Tester::run_suite` enforce a `150 ms` `Time Limit:` header on
 /// an infinite-loop binary, completing well under 3 seconds and marking the run as timed out.
 #[test]
-fn compiler_and_tester_handle_tle_within_timeout_budget() {
+fn tle_budget() {
     let workspace = TempWorkspace::new("argo_int_tle");
     let source = concat!(
         "/**\n",
@@ -173,8 +177,7 @@ fn compiler_and_tester_handle_tle_within_timeout_budget() {
         "}\n",
     );
 
-    let (binary, in_file) =
-        build_with_single_test(&workspace.path, "tle_loop", source, "", "0\n", None);
+    let (binary, in_file) = build_test(&workspace.path, "tle_loop", source, "", "0\n", None);
 
     let started = Instant::now();
     let tests_run = Tester::run_suite(&binary).expect("TLE run_suite should not return Err");
@@ -197,10 +200,10 @@ fn compiler_and_tester_handle_tle_within_timeout_budget() {
     assert!(!result.status.success());
 }
 
-/// Verifies `Compiler::build` and `Tester::run_suite` recover cleanly from `SIGABRT` runtime
-/// errors without panicking even if `gdb` is absent on the host.
+/// verifies `Compiler::build` and `Tester::run_suite` recover cleanly from `SIGABRT` runtime
+/// errors without panicking even if `GDB` is absent on the host.
 #[test]
-fn compiler_and_tester_handle_rte_cleanly() {
+fn rte_result() {
     let workspace = TempWorkspace::new("argo_int_rte");
     let source = concat!(
         "#include <cstdlib>\n",
@@ -210,8 +213,7 @@ fn compiler_and_tester_handle_rte_cleanly() {
         "}\n",
     );
 
-    let (binary, in_file) =
-        build_with_single_test(&workspace.path, "rte_abort", source, "", "0\n", None);
+    let (binary, in_file) = build_test(&workspace.path, "rte_abort", source, "", "0\n", None);
 
     let tests_run = Tester::run_suite(&binary).expect("RTE run_suite should recover cleanly");
     assert_eq!(tests_run, 1);
@@ -223,11 +225,11 @@ fn compiler_and_tester_handle_rte_cleanly() {
     assert_eq!(result.signal, Some(libc::SIGABRT));
 }
 
-/// Verifies debug compilation enables ASan/UBSan detection via `Runner::has_sanitizer` and
+/// verifies debug compilation enables ASan/UBSan detection via `Runner::has_sanitizer` and
 /// executes cleanly under `Tester::run_suite` with a `256 MB` memory limit header without crashing
 /// on `RLIMIT_AS` shadow-memory allocation.
 #[test]
-fn debug_build_with_memory_limit_runs_cleanly_under_sanitizers() {
+fn sanitizer_memory() {
     let workspace = TempWorkspace::new("argo_int_asan");
     let source = concat!(
         "/**\n",
@@ -246,8 +248,8 @@ fn debug_build_with_memory_limit_runs_cleanly_under_sanitizers() {
     );
 
     let sanitizer_compiler =
-        find_sanitizer_compiler().expect("expected g++ or clang++ with ASan/UBSan support");
-    let (binary, in_file) = build_with_single_test(
+        sanitizer_compiler().expect("expected g++ or clang++ with ASan/UBSan support");
+    let (binary, in_file) = build_test(
         &workspace.path,
         "asan_ok",
         source,
@@ -275,11 +277,11 @@ fn debug_build_with_memory_limit_runs_cleanly_under_sanitizers() {
     assert_eq!(result.stdout, "60\n");
 }
 
-/// Verifies `profiler.py` and `tracer.py` byte-compile cleanly without generating `__pycache__`,
-/// and validates `parse_perf_stat_lines`, `build_vectorization_command`, and
-/// `run_vectorization_report` error handling on invalid C++ code.
+/// verifies `profiler.py` and `tracer.py` byte-compile cleanly without generating `__pycache__`,
+/// and validates `parse_stats`, `build_command`, and
+/// `report_vectorization` error handling on invalid C++ code.
 #[test]
-fn python_profiler_compiles_and_passes_unit_checks() {
+fn python_profile() {
     let workspace = TempWorkspace::new("argo_int_py_prof");
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let profiler_py = repo_root.join("src/core/profiler.py");
@@ -309,13 +311,13 @@ import os
 import sys
 
 profiler_path = sys.argv[1]
-bad_cpp_path = sys.argv[2]
+bad_path = sys.argv[2]
 
 spec = importlib.util.spec_from_file_location("argo_profiler", profiler_path)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
-parsed = mod.parse_perf_stat_lines([
+parsed = mod.parse_stats([
     "# comment",
     "1,234;;cycles:u",
     "1,234.56;;task-clock",
@@ -325,9 +327,9 @@ assert parsed["cycles"] == 1234, f"unexpected cycles: {parsed}"
 assert parsed["task-clock"] == 1234, f"unexpected task-clock: {parsed}"
 assert "branches" not in parsed
 
-cmd = mod.build_vectorization_command(
+cmd = mod.build_command(
     "g++",
-    bad_cpp_path,
+    bad_path,
     cpp_std="23",
     mode="ofast",
     include_dirs=["/inc"],
@@ -343,7 +345,7 @@ os.environ["ARGO_BUILD_MODE"] = ""
 os.environ["ARGO_INCLUDE_DIRS"] = "[]"
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    mod.run_vectorization_report("g++", bad_cpp_path)
+    mod.report_vectorization("g++", bad_path)
 output = buf.getvalue()
 assert "@@ARGO_ERR@@" in output, output
 assert "Passed" not in output, output
